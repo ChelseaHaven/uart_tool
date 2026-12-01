@@ -6,6 +6,7 @@
 #include "protocols/binarychannels.h"
 #include <QHash>
 #include <QObject>
+#include <QStringList>
 #include <QTimer>
 #include <QVariantList>
 class ProtocolSession final : public QObject {
@@ -14,6 +15,7 @@ class ProtocolSession final : public QObject {
     Q_PROPERTY(ProtocolTemplateStore *templateStore READ templateStore CONSTANT)
     Q_PROPERTY(QString selectedProtocolId READ selectedProtocolId NOTIFY selectionChanged)
     Q_PROPERTY(QString selectedDescription READ selectedDescription NOTIFY selectionChanged)
+    Q_PROPERTY(QString dictionaryFieldAllowlist READ dictionaryFieldAllowlist NOTIFY dictionaryConfigurationChanged)
     Q_PROPERTY(QString statusText READ statusText NOTIFY statusChanged)
     Q_PROPERTY(QString binaryTemplateName READ binaryTemplateName NOTIFY configurationChanged)
     Q_PROPERTY(QVariantMap binaryConfiguration READ binaryConfiguration NOTIFY configurationChanged)
@@ -34,6 +36,7 @@ public:
     ProtocolTemplateStore *templateStore() { return &m_templates; }
     QString selectedProtocolId() const { return m_selected; }
     QString selectedDescription() const;
+    QString dictionaryFieldAllowlist() const { return m_dictionaryAllowedFields.join(","); }
     QString statusText() const { return m_status; }
     QVariantMap binaryConfiguration() const;
     QString binaryTemplateName() const { return m_binaryTemplateName; }
@@ -69,14 +72,17 @@ public:
         return {{"configuration",configuration},{"error",error}};
     }
     Q_INVOKABLE bool selectProtocol(const QString &id);
+    Q_INVOKABLE QString setDictionaryFieldAllowlist(const QString &text);
+    Q_INVOKABLE void saveSelection() const;
     Q_INVOKABLE bool selectBinaryChannel(const QString &id);
     Q_INVOKABLE bool applyBinaryConfiguration(const QVariantMap &configuration);
-    void feedBytes(const QByteArray &bytes);
+    void feedBytes(const QByteArray &bytes, qint64 receivedNs = -1);
     void reset();
 signals:
-    void frameDecoded(const DecodedFrame &frame);
+    void frameDecoded(const DecodedFrame &frame, qint64 receivedNs);
     void selectionChanged(); void statusChanged(); void sessionReset();
     void configurationChanged(); void configurationErrorChanged();
+    void dictionaryConfigurationChanged();
     void statisticsChanged(); void latestFrameChanged(); void latestFrameAboutToChange();
     void displayPausedChanged();
     void binaryChannelsChanged(); void binaryChannelChanged();
@@ -85,6 +91,7 @@ private:
     ProtocolTemplateStore m_templates;
     QVariantList m_choices,m_latestRows;
     QString m_selected="none",m_status=QStringLiteral("未启用协议解析"),m_configError,m_lastTime;
+    QStringList m_dictionaryAllowedFields;
     BinaryConfig m_binary;
     QString m_binaryTemplateName;
     BinaryChannels m_binaryChannels;
@@ -97,6 +104,7 @@ private:
     quint64 m_frames=0;
     bool m_dirty=false,m_frameDirty=false;
     bool m_displayPaused=false;
+    bool m_binaryCommandChanged=false;
     void publish();
     void rebuildBinaryChannels(bool selectCurrent=false);
     void syncChannel(bool force=false);

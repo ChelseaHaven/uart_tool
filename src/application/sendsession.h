@@ -1,6 +1,7 @@
 #pragma once
 #include "core/bytesink.h"
 #include <QObject>
+#include <QVariantList>
 
 // Input encoding and send status only. The selected transport owns its queue.
 class SendSession final : public QObject {
@@ -15,6 +16,8 @@ public:
     QString statusText() const { return m_status; }
     bool failed() const { return m_failed; }
     Q_INVOKABLE bool send(const QString &input,bool hexMode,const QString &ending);
+    Q_INVOKABLE bool sendWithVariables(const QString &input,bool hexMode,const QString &ending,
+                                       const QVariantList &variables);
     void transportChanged();
 signals:
     void connectionChanged(); void statusChanged();

@@ -11,7 +11,7 @@ public:
     virtual bool isOpen() const = 0;
     virtual void close() = 0;
 signals:
-    void bytesReceived(const QByteArray &bytes);
+    void bytesReceived(const QByteArray &bytes, qint64 receivedNs = -1, qint64 utcUs = -1);
     void opened();
     void closed();
 };

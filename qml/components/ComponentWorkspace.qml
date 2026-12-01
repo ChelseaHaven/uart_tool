@@ -17,6 +17,19 @@ Rectangle {
     property var copiedWidget: null
     property var blankPastePoint: null
     property Item maximizedWidget: null
+    property Item runningKeyCard: null
+    property Item bindingSettingsOwner: null
+    function claimBindingSettings(card) {
+        if(bindingSettingsOwner && bindingSettingsOwner!==card) bindingSettingsOwner.closeBindingSettings()
+        bindingSettingsOwner=card
+    }
+    function releaseBindingSettings(card) {
+        if(bindingSettingsOwner===card) bindingSettingsOwner=null
+    }
+    onVisibleChanged: { if (!visible) runningKeyCard=null }
+    property Item globalVariablesCard: null
+
+    function variableValues() { return globalVariablesCard ? globalVariablesCard.snapshotVariables() : [] }
     property bool dragHighlight: false
     property string message: ""
     color: (dropArea.containsDrag || dragHighlight)?Theme.accentSoft:Theme.input
@@ -25,7 +38,7 @@ Rectangle {
     function plotSettings(type) {
         return type === "xy-plot"
             ? ["focusEnabled", "xReferenceEnabled", "xReferenceValue", "yReferenceEnabled", "yReferenceValue"]
-            : ["focusEnabled", "referenceEnabled", "referenceValue"]
+            : ["focusEnabled", "referenceLines"]
     }
 
     function snapshotWidget(index) {
@@ -34,8 +47,11 @@ Rectangle {
         const component={type:row.componentType,x:row.posX,y:row.posY,
                          width:row.itemWidth,height:row.itemHeight}
         if(row.componentType==="quick-send") {
-            component.name=row.commandName
             if(card) component.send=card.snapshotSend()
+        } else if(row.componentType==="key-bindings") {
+            if(card) component.bindings=card.snapshotBindings()
+        } else if(row.componentType==="global-variables") {
+            if(card) component.variables=card.snapshotVariables()
         } else if(card) {
             for (const key of plotSettings(row.componentType))
                 component[key]=card[key]
@@ -58,12 +74,16 @@ Rectangle {
 
     function appendWidget(component) {
         widgets.append({componentType:component.type,instanceId:nextId++,
-                        commandName:component.name || "",
                         posX:component.x,posY:component.y,itemWidth:component.width,itemHeight:component.height})
         const card=instances.itemAt(widgets.count-1)?.item
         if(!card) return null
         if(component.type==="quick-send") {
             if(component.send) card.restoreSend(component.send)
+        } else if(component.type==="key-bindings") {
+            if(component.bindings !== undefined) card.restoreBindings(component.bindings)
+        } else if(component.type==="global-variables") {
+            globalVariablesCard=card
+            if(component.variables !== undefined) card.restoreVariables(component.variables)
         } else {
             for (const key of plotSettings(component.type)) {
                 if(component[key] !== undefined) card[key]=component[key]
@@ -78,6 +98,8 @@ Rectangle {
 
     function restoreLayout(layout) {
         if(!layout.components) return
+        runningKeyCard=null
+        globalVariablesCard=null
         maximizedWidget=null
         activeId=-1
         blankPastePoint=null
@@ -108,6 +130,9 @@ Rectangle {
         message=layouts.exportLayout(snapshotLayout(),file) ? "布局已导出" : layouts.lastError
     }
 
+    function openImportDialog() { importDialog.open() }
+    function openExportDialog() { exportDialog.open() }
+
     Component.onCompleted: restoreLayout(layouts.lastLayout())
 
     Files.FileDialog {
@@ -130,7 +155,10 @@ Rectangle {
     }
 
     function minimumWidgetWidth(type) {
-        return type==="quick-send" ? 384 : 300
+        return type==="quick-send"?280:type==="key-bindings"?220:type==="global-variables"?240:300
+    }
+    function minimumWidgetHeight(type) {
+        return type==="quick-send" || type==="global-variables" || type==="key-bindings" ? 130 : 200
     }
     function activateWidget(id) {
         blankPastePoint=null
@@ -139,6 +167,8 @@ Rectangle {
         activeId=id
     }
     function removeWidget(widget) {
+        if (runningKeyCard===widget.item) runningKeyCard=null
+        if (globalVariablesCard===widget.item) globalVariablesCard=null
         if (widget.maximized) maximizedWidget=null
         stackingOrder=stackingOrder.filter(id=>id!==widget.instanceId)
         if (activeId===widget.instanceId)
@@ -151,7 +181,11 @@ Rectangle {
         }
         return null
     }
-    function prepareNewWidget() {
+    function prepareNewWidget(type) {
+        if (type==="global-variables" && globalVariablesCard) {
+            message="工作区已有「全局变量」组件。"
+            return false
+        }
         if (widgets.count>=8) {
             message="最多放置 8 个组件。"
             return false
@@ -172,14 +206,15 @@ Rectangle {
         return canvas.mapFromItem(source,x-16,y-16)
     }
     function addWidget(type,position) {
-        if (type!=="time-plot" && type!=="xy-plot" && type!=="quick-send") return false
-        if (!prepareNewWidget()) return false
+        if (!["time-plot", "xy-plot", "quick-send", "key-bindings", "global-variables"].includes(type)) return false
+        if (!prepareNewWidget(type)) return false
         const point=position ? dropPoint(workspace,position.x,position.y) : Qt.point(0,0)
-        const sending=type==="quick-send"
+        const compact=type==="quick-send" || type==="key-bindings" || type==="global-variables"
         const xyPlot=type==="xy-plot"
-        const preferredWidth=xyPlot ? Math.min(360,viewport.height-24) : sending ? 400 : 760
+        const preferredWidth=xyPlot ? Math.min(360,viewport.height-24) : compact ? 400 : 760
+        const preferredHeight=type==="quick-send" || type==="key-bindings" ? 180 : compact ? 290 : 350
         const itemWidth=Math.max(minimumWidgetWidth(type),Math.min(preferredWidth,viewport.width-24))
-        const itemHeight=xyPlot ? itemWidth : Math.max(200,Math.min(sending?290:350,viewport.height-24))
+        const itemHeight=xyPlot ? itemWidth : Math.max(minimumWidgetHeight(type),Math.min(preferredHeight,viewport.height-24))
         placeNewWidget({type:type,width:itemWidth,height:itemHeight},point)
         forceActiveFocus(Qt.MouseFocusReason)
         return true
@@ -196,7 +231,7 @@ Rectangle {
         const anchor=activeWidget()
         const point=blankPastePoint ?? Qt.point((anchor ? anchor.posX : copiedWidget.x)+24,
                                                 (anchor ? anchor.posY : copiedWidget.y)+24)
-        if (!prepareNewWidget()) return
+        if (!prepareNewWidget(copiedWidget.type)) return
         const component=Object.assign({},copiedWidget)
         const card=placeNewWidget(component,point)
         if (card && component.channels && series) {
@@ -228,36 +263,31 @@ Rectangle {
     }
     function resizeWidget(index,edges,dx,dy) {
         const item=widgets.get(index)
-        const minimumWidth=minimumWidgetWidth(item.componentType)
+        const minimumWidth=instances.itemAt(index)?.item?.minimumCardWidth ?? minimumWidgetWidth(item.componentType)
+        const minimumHeight=minimumWidgetHeight(item.componentType)
         let left=item.posX, top=item.posY, right=left+item.itemWidth, bottom=top+item.itemHeight
         if(edges.includes("l")) left=Math.max(0,Math.min(right-minimumWidth,left+dx))
         if(edges.includes("r")) right=Math.max(left+minimumWidth,Math.min(8192,right+dx))
-        if(edges.includes("t")) top=Math.max(0,Math.min(bottom-200,top+dy))
-        if(edges.includes("b")) bottom=Math.max(top+200,Math.min(8192,bottom+dy))
+        if(edges.includes("t")) top=Math.max(0,Math.min(bottom-minimumHeight,top+dy))
+        if(edges.includes("b")) bottom=Math.max(top+minimumHeight,Math.min(8192,bottom+dy))
         widgets.set(index,{posX:left,posY:top,itemWidth:right-left,itemHeight:bottom-top})
     }
     function toggleMaximize(widget) {
         maximizedWidget=maximizedWidget===widget?null:widget
         viewport.contentX=0; viewport.contentY=0
     }
+    function restoreForDrag(widget,ratio,offsetY,sceneX,sceneY) {
+        if(maximizedWidget!==widget) return
+        const item=widgets.get(widget.index)
+        const point=canvas.mapFromItem(null,sceneX,sceneY)
+        widgets.set(widget.index,{
+            posX:Math.max(0,Math.min(8192-item.itemWidth,point.x-ratio*item.itemWidth)),
+            posY:Math.max(0,Math.min(8192-item.itemHeight,point.y-offsetY))
+        })
+        maximizedWidget=null
+    }
     ColumnLayout {
         anchors.fill: parent; anchors.margins: 10; spacing: 8
-        RowLayout {
-            Layout.fillWidth: true
-            Text { text: "组件画布"; color: Theme.secondary; font.bold: true; font.pixelSize: 12 }
-            Text {
-                id: layoutStatus
-                Layout.fillWidth: true
-                text: workspace.message || "拖动标题移动 · 拖动边缘拉伸"
-                elide: Text.ElideRight; horizontalAlignment: Text.AlignRight
-                color: Theme.muted; font.pixelSize: 11
-                HoverHandler { id: layoutStatusHover }
-                ToolTip.visible: layoutStatusHover.hovered && truncated
-                ToolTip.text: text
-            }
-            AppButton { objectName: "importComponentLayout"; text: "导入布局"; implicitWidth: 76; implicitHeight: 30; onClicked: importDialog.open() }
-            AppButton { objectName: "exportComponentLayout"; text: "导出布局"; implicitWidth: 76; implicitHeight: 30; onClicked: exportDialog.open() }
-        }
         Flickable {
             id: viewport; objectName: "componentCanvas"
             Layout.fillWidth: true; Layout.fillHeight: true; clip: true
@@ -293,7 +323,6 @@ Rectangle {
                         id: loader
                         required property int index
                         required property string componentType
-                        required property string commandName
                         required property int instanceId
                         required property real posX
                         required property real posY
@@ -301,7 +330,7 @@ Rectangle {
                         required property real itemHeight
                         readonly property bool maximized: workspace.maximizedWidget===loader
                         x: maximized?0:posX; y: maximized?0:posY
-                        width: maximized && componentType==="quick-send"
+                        width: maximized && (componentType==="quick-send" || componentType==="key-bindings")
                             ? Math.max(viewport.width,workspace.minimumWidgetWidth(componentType))
                             : maximized ? viewport.width : itemWidth
                         height: maximized?viewport.height:itemHeight
@@ -311,6 +340,8 @@ Rectangle {
                             switch(componentType) {
                             case "xy-plot": return xyPlot
                             case "quick-send": return quickSend
+                            case "key-bindings": return keyBindings
+                            case "global-variables": return globalVariables
                             default: return timePlot
                             }
                         }
@@ -320,6 +351,7 @@ Rectangle {
                             function onCopyRequested() { workspace.copyWidget(loader) }
                             function onPasteRequested() { workspace.pasteWidget() }
                             function onMoveRequested(dx,dy) { workspace.moveWidget(loader.index,dx,dy) }
+                            function onRestoreForDragRequested(ratio,offsetY,x,y) { workspace.restoreForDrag(loader,ratio,offsetY,x,y) }
                             function onResizeRequested(edges,dx,dy) { workspace.resizeWidget(loader.index,edges,dx,dy) }
                             function onMaximizeRequested() { workspace.toggleMaximize(loader) }
                             function onRemoveRequested() { workspace.removeWidget(loader) }
@@ -336,8 +368,35 @@ Rectangle {
                             id: quickSend
                             QuickSendCard {
                                 instanceId: loader.instanceId; sender: workspace.sender
-                                commandName: loader.commandName
-                                onRenameRequested: function(name) { widgets.setProperty(loader.index,"commandName",name) }
+                                onMinimumCardWidthChanged: {
+                                    if(loader.itemWidth<minimumCardWidth)
+                                        widgets.setProperty(loader.index,"itemWidth",minimumCardWidth)
+                                }
+                                variableSource: workspace
+                                pasteAvailable: workspace.copiedWidget!==null && workspace.widgetCount<8
+                                maximized: loader.maximized; selected: workspace.activeId===loader.instanceId
+                            }
+                        }
+                        Component {
+                            id: keyBindings
+                            KeyBindingCard {
+                                id: keys
+                                popupCoordinator: workspace
+                                instanceId: loader.instanceId; sender: workspace.sender
+                                running: workspace.runningKeyCard===keys
+                                variableSource: workspace
+                                onRunRequested: workspace.runningKeyCard=keys
+                                onStopRequested: {
+                                    if (workspace.runningKeyCard===keys) workspace.runningKeyCard=null
+                                }
+                                pasteAvailable: workspace.copiedWidget!==null && workspace.widgetCount<8
+                                maximized: loader.maximized; selected: workspace.activeId===loader.instanceId
+                            }
+                        }
+                        Component {
+                            id: globalVariables
+                            GlobalVariablesCard {
+                                instanceId: loader.instanceId
                                 pasteAvailable: workspace.copiedWidget!==null && workspace.widgetCount<8
                                 maximized: loader.maximized; selected: workspace.activeId===loader.instanceId
                             }

@@ -39,5 +39,6 @@ private:
     QTimer m_hold;
     QPointF m_lastPointer;
     bool m_panX=false,m_panY=false;
+    bool m_dragging=false;
     bool m_focusEnabled=true,m_focusActive=false;
 };

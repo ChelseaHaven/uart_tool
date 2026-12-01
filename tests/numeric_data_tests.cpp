@@ -1,4 +1,5 @@
 #include "plotting/numericstream.h"
+#include "plotting/plotviewport.h"
 #include "application/protocolsession.h"
 #include <QtTest>
 #include <QTemporaryDir>
@@ -19,6 +20,7 @@ private slots:
         QCOMPARE(stream.points(csvKey,-60,stream.latestTime()).size(),2);
         QVERIFY(protocol.selectProtocol("keyvalue")); QVERIFY(stream.channels().isEmpty());
         protocol.feedBytes("bad line\n"); QVERIFY(stream.channels().isEmpty());
+        QVERIFY(protocol.setDictionaryFieldAllowlist("awa,aaa").isEmpty());
         protocol.feedBytes("awa:2.0,  aaa:3\n"); QTRY_COMPARE(stream.channels().size(),2);
         QCOMPARE(stream.channels()[0].toMap()["name"].toString(),QString("awa"));
         QVERIFY(protocol.selectProtocol("binary")); QVERIFY(stream.channels().isEmpty());
@@ -40,6 +42,9 @@ private slots:
         });
 
         QVERIFY(protocol.selectProtocol("keyvalue"));
+        QStringList allowed{"speed","temp","current"};
+        for(int i=0;i<NumericStream::MaxChannels;++i) allowed.append("extra_"+QString::number(i));
+        QVERIFY(protocol.setDictionaryFieldAllowlist(allowed.mid(0,NumericStream::MaxChannels).join(",")).isEmpty());
         protocol.feedBytes("speed:10,temp:25\n");
         QTRY_COMPARE(protocol.latestFields().size(),2);
         const auto speed=stream.channels().at(0).toMap().value("key").toString();
@@ -81,6 +86,7 @@ private slots:
         connect(&protocol,&ProtocolSession::frameDecoded,&stream,&NumericStream::appendFrame);
         connect(&protocol,&ProtocolSession::sessionReset,&stream,&NumericStream::clear);
         QVERIFY(protocol.selectProtocol("keyvalue"));
+        QVERIFY(protocol.setDictionaryFieldAllowlist("x,y").isEmpty());
         protocol.feedBytes("x:1, y:10\nx:2, y:20\ny:30, x:3\n");
         const auto x=QStringLiteral("1:x:-1"), y=QStringLiteral("1:y:-1");
         QCOMPARE(stream.xyPoints(x,y),(QVector<QPointF>{{1,10},{2,20},{3,30}}));
@@ -89,6 +95,68 @@ private slots:
         protocol.reset();
         QVERIFY(stream.xyPoints(x,y).isEmpty());
     }
+    void dictionaryAllowlistControlsDisplayOrder() {
+        ProtocolSession protocol;
+        QVERIFY(protocol.selectProtocol("keyvalue"));
+        QVERIFY(protocol.setDictionaryFieldAllowlist("motor3, motor1,motor4,motor2").isEmpty());
+        protocol.feedBytes("motor2:2,motor1:1\n");
+        QTRY_COMPARE(protocol.latestFields().size(),2);
+        QCOMPARE(protocol.latestFields().at(0).toMap().value("name").toString(),QString("motor1"));
+        QCOMPARE(protocol.latestFields().at(1).toMap().value("name").toString(),QString("motor2"));
+        protocol.feedBytes("motor4:4,motor3:3\n");
+        QTRY_COMPARE(protocol.latestFields().size(),4);
+        const QStringList expected{"motor3","motor1","motor4","motor2"};
+        for(int i=0;i<expected.size();++i)
+            QCOMPARE(protocol.latestFields().at(i).toMap().value("name").toString(),expected[i]);
+        protocol.feedBytes("motor2:20,motor4:40,motor1:10,motor3:30\n");
+        QTRY_COMPARE(protocol.latestFields().at(0).toMap().value("value").toDouble(),30.);
+        for(int i=0;i<expected.size();++i)
+            QCOMPARE(protocol.latestFields().at(i).toMap().value("name").toString(),expected[i]);
+        QVERIFY(protocol.setDictionaryFieldAllowlist("").isEmpty());
+        protocol.feedBytes(QByteArray("motor2:2,motor1:1\n").repeated(3));
+        QTRY_COMPARE(protocol.latestFields().size(),2);
+        QCOMPARE(protocol.latestFields().at(0).toMap().value("name").toString(),QString("motor1"));
+        QCOMPARE(protocol.latestFields().at(1).toMap().value("name").toString(),QString("motor2"));
+        protocol.feedBytes(QByteArray("beta:1,alpha10:10,alpha2:2,motor10:10\n").repeated(3));
+        QTRY_COMPARE(protocol.latestFields().size(),6);
+        const QStringList natural{"alpha2","alpha10","beta","motor1","motor2","motor10"};
+        for(int i=0;i<natural.size();++i)
+            QCOMPARE(protocol.latestFields().at(i).toMap().value("name").toString(),natural[i]);
+        protocol.feedBytes("motor10:100,alpha2:20\n");
+        QTRY_COMPARE(protocol.latestFields().at(0).toMap().value("value").toDouble(),20.);
+        for(int i=0;i<natural.size();++i)
+            QCOMPARE(protocol.latestFields().at(i).toMap().value("name").toString(),natural[i]);
+    }
+    void plotGapThresholdFollowsSamplingCadence() {
+        const QVector<QPointF> burst{{0.,0.},{0.01,0.},{0.02,0.},{0.85,0.},{0.851,0.},{0.852,0.}};
+        QVERIFY(PlotHistory::gapThreshold(burst)<0.83);
+        const QVector<QPointF> slow{{0.,0.},{1.,0.},{2.,0.},{3.,0.},{4.,0.}};
+        const auto slowThreshold=PlotHistory::gapThreshold(slow);
+        QVERIFY(slowThreshold>1.);
+        QVERIFY(slowThreshold<2.);
+
+        const QVector<QPointF> sparse{{0.,0.},{0.1,0.},{2.5,0.},{5.,0.},{7.,0.}};
+        const auto sparseThreshold=PlotHistory::gapThreshold(sparse);
+        QVERIFY(sparseThreshold>=0.1);
+        QVERIFY(sparseThreshold<2.);
+    }
+
+    void threeMinutePlotViewport() {
+        PlotViewport view;
+        constexpr double latest=200.;
+        QCOMPARE(view.timeSpan(),10.);
+        view.pan(-100.,0.,true,false,latest);
+        QCOMPARE(view.range(latest).left,20.);
+        QVERIFY(!view.following());
+
+        view.reset();
+        view.zoom(100.,true,false,0.5,0.5,latest);
+        QCOMPARE(view.timeSpan(),180.);
+        QCOMPARE(view.range(latest).left,20.);
+        QCOMPARE(view.range(latest).right,latest);
+        QVERIFY(view.following());
+    }
+
     void boundedAndNumericOnly() {
         NumericStream stream; DecodedFrame frame;
         frame.fields.append({"value","float64",2.0,8,1});

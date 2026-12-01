@@ -23,14 +23,13 @@ ApplicationWindow {
     palette.disabled.windowText: Theme.disabledText; palette.disabled.base: Theme.disabledSurface
     onClosing: {
         componentArea.saveLayout()
-        const layout = dockLayout.snapshotLayout()
-        layout.leftPage = root.leftPage
-        appSettings.saveDockLayout(layout)
+        appSettings.saveDockLayout(dockLayout.snapshotLayout())
+        protocolSession.saveSelection()
         serialDock.shutdown(); componentDock.shutdown(); receiveDock.shutdown()
     }
     property bool settingsOpen: false
     readonly property var savedDockLayout: appSettings.loadDockLayout()
-    property int leftPage: savedDockLayout.leftPage === 1 ? 1 : 0
+    property int leftPage: 0
     readonly property var dockPanels: [serialDock,componentDock,receiveDock]
     readonly property var plotSeries: typeof numericStream!=="undefined"?numericStream:null
     readonly property var sender: typeof sendSession!=="undefined"?sendSession:null
@@ -55,7 +54,6 @@ ApplicationWindow {
             Layout.fillWidth: true
             ownerWindow: root
             actions: [
-                RecordingControls { recorder: root.recorder },
                 TitleActionButton {
                     objectName: "settingsButton"
                     icon.source: "icons/settings.svg"
@@ -115,6 +113,22 @@ ApplicationWindow {
             }
             DockPanel {
                 id: componentDock; panelKey: "components"; title: "组件工作区"
+                headerActions: [
+                    AppButton {
+                        objectName: "importComponentLayout"
+                        text: "导入布局"; width: 76; height: 28
+                        onClicked: componentArea.openImportDialog()
+                        ToolTip.visible: hovered && componentArea.message.length>0
+                        ToolTip.text: componentArea.message
+                    },
+                    AppButton {
+                        objectName: "exportComponentLayout"
+                        text: "导出布局"; width: 76; height: 28
+                        onClicked: componentArea.openExportDialog()
+                        ToolTip.visible: hovered && componentArea.message.length>0
+                        ToolTip.text: componentArea.message
+                    }
+                ]
                 ownerWindow: root; dockArea: dockWorkspace; dockPanels: root.dockPanels; workspaceActive: !root.settingsOpen
                 minimumFloatWidth: 380; minimumFloatHeight: 300
                 onDockPlacementRequested: function(direction,targetPanel,placement) { dockLayout.placePanel(componentDock,direction,targetPanel,placement) }

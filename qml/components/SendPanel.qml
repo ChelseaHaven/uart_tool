@@ -7,10 +7,16 @@ Item {
     id: panel
     objectName: "sendPanel"
     required property QtObject sender
+    property var variableSource: null
     required property int formatIndex
     readonly property bool tuning: formatIndex===2
     property string lastStatus: ""
     property bool lastFailed: false
+    property var textHistory: []
+    property var hexHistory: []
+    property int historyIndex: -1
+    property string historyDraft: ""
+    property bool restoringHistory: false
     readonly property bool canSend: sender!==null && sender.connected
         && (tuning || input.length>0 || endingCombo.currentValue!=="none")
     readonly property bool intervalValid: intervalInput.acceptableInput
@@ -30,6 +36,51 @@ Item {
         repeatToggle.checked=config.repeat
         intervalInput.text=config.intervalMs
         parameterEditor.restoreParameters(config.parameters)
+    }
+
+    function historyForCurrentMode() {
+        return formatIndex===1 ? hexHistory : textHistory
+    }
+    function setHistoryForCurrentMode(entries) {
+        if(formatIndex===1) hexHistory=entries
+        else textHistory=entries
+    }
+    function rememberSend(payload) {
+        if(formatIndex!==0 && formatIndex!==1) return
+        let entries=historyForCurrentMode().slice()
+        if(entries.length===0 || entries[entries.length-1]!==payload) entries.push(payload)
+        if(entries.length>100) entries=entries.slice(entries.length-100)
+        setHistoryForCurrentMode(entries)
+        historyIndex=-1
+    }
+    function showHistoryText(value, cursor) {
+        restoringHistory=true
+        input.text=value
+        input.cursorPosition=cursor
+        restoringHistory=false
+    }
+    function historyUp() {
+        const entries=historyForCurrentMode()
+        if(entries.length===0) return false
+        if(historyIndex<0) {
+            historyDraft=input.text
+            historyIndex=entries.length
+        }
+        if(historyIndex>0) historyIndex--
+        showHistoryText(entries[historyIndex], 0)
+        return true
+    }
+    function historyDown() {
+        if(historyIndex<0) return false
+        const entries=historyForCurrentMode()
+        if(historyIndex<entries.length-1) {
+            historyIndex++
+            showHistoryText(entries[historyIndex], input.text.length)
+        } else {
+            historyIndex=-1
+            showHistoryText(historyDraft, historyDraft.length)
+        }
+        return true
     }
 
     function submit() {
@@ -58,9 +109,11 @@ Item {
             }
             payload=encoded.text
         }
-        const accepted=sender.send(payload,formatIndex===1,endingCombo.currentValue)
+        const accepted=sender.sendWithVariables(payload,formatIndex===1,endingCombo.currentValue,
+            variableSource ? variableSource.variableValues() : [])
         lastStatus=sender.statusText
         lastFailed=sender.failed
+        if(accepted && input.text.length>0) rememberSend(input.text)
         return accepted
     }
     SendTimer {
@@ -70,6 +123,7 @@ Item {
     onSenderChanged: sendTimer.stop()
     onFormatIndexChanged: {
         sendTimer.stop()
+        historyIndex=-1
         panel.lastStatus=""
         panel.lastFailed=false
     }
@@ -85,13 +139,16 @@ Item {
         anchors.fill: parent; spacing: 6
         ParameterSendEditor {
             id: parameterEditor
+            allowVariableReferences: true
             Layout.fillWidth: true; Layout.fillHeight: true
+            Layout.minimumWidth: 0; Layout.maximumWidth: panel.width
             visible: panel.tuning
             onSubmitRequested: panel.submit()
         }
         Rectangle {
             visible: !panel.tuning
             Layout.fillWidth: true; Layout.fillHeight: true
+            Layout.minimumWidth: 0; Layout.maximumWidth: panel.width
             color: Theme.input; border.color: input.activeFocus?Theme.accent:Theme.border; radius: 5
             ScrollView {
                 anchors.fill: parent; anchors.margins: 1; clip: true
@@ -106,9 +163,16 @@ Item {
                     persistentSelection: true
                     ContextMenu.menu: null
                     TextEditingMenu { editor: input }
+                    onTextChanged: if(!panel.restoringHistory) panel.historyIndex=-1
                     Keys.onPressed: function(event) {
                         if (event.matches(StandardKey.Copy)) input.copy()
                         else if (event.matches(StandardKey.Paste)) input.paste()
+                        else if (event.modifiers===Qt.NoModifier && event.key===Qt.Key_Up
+                                 && input.text.slice(0,input.cursorPosition).indexOf("\n")<0
+                                 && panel.historyUp()) event.accepted=true
+                        else if (event.modifiers===Qt.NoModifier && event.key===Qt.Key_Down
+                                 && input.text.slice(input.cursorPosition).indexOf("\n")<0
+                                 && panel.historyDown()) event.accepted=true
                         else if ((event.key===Qt.Key_Return || event.key===Qt.Key_Enter) && (event.modifiers & Qt.ControlModifier))
                             panel.submit()
                         else return
@@ -119,33 +183,34 @@ Item {
         }
         RowLayout {
             Layout.fillWidth: true
-            spacing: 4
+            Layout.minimumWidth: 0
+            spacing: 2
             AppButton {
                 objectName: "addSendParameter"
                 visible: panel.tuning
-                text: "+ 参数"; implicitWidth: 56; implicitHeight: 27
+                text: "+ 参数"; implicitWidth: 48; implicitHeight: 27
                 enabled: parameterEditor.canAddParameter
                 onClicked: parameterEditor.addParameter()
             }
-            Item { Layout.fillWidth: true }
             SendEndingCombo {
                 id: endingCombo
-                Layout.preferredWidth: 80
+                Layout.minimumWidth: 56; Layout.preferredWidth: 56; Layout.maximumWidth: 56
+                leftPadding: 6; rightPadding: 20
                 implicitHeight: 27
                 currentIndex: 1
             }
             CheckBox {
                 id: repeatToggle
                 objectName: "timedSendToggle"
-                text: "定时发送"; padding: 0; spacing: 4; font.pixelSize: 12
+                text: "定时发送"; padding: 0; spacing: 3; font.pixelSize: 12
                 enabled: !sendTimer.running
             }
             AppTextField {
                 id: intervalInput
                 objectName: "timedSendInterval"
-                Layout.preferredWidth: 52
+                Layout.minimumWidth: 40; Layout.preferredWidth: 40; Layout.maximumWidth: 40
                 implicitHeight: 27
-                leftPadding: 5; rightPadding: 5
+                leftPadding: 4; rightPadding: 4
                 text: "1000"
                 Accessible.name: "发送间隔（毫秒）"
                 enabled: !sendTimer.running
@@ -154,9 +219,11 @@ Item {
                 validator: IntValidator { bottom: 1; top: 2147483647 }
             }
             Text { text: "ms"; color: Theme.secondary; font.pixelSize: 12 }
+            Item { Layout.fillWidth: true; Layout.minimumWidth: 0 }
             AppButton {
+                id: sendButton
                 objectName: "sendButton"
-                text: panel.sendLabel; primary: true; implicitWidth: 54; implicitHeight: 27
+                text: panel.sendLabel; primary: true; implicitWidth: 46; implicitHeight: 27
                 enabled: panel.sendEnabled
                 onClicked: panel.submit()
             }

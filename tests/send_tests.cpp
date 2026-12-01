@@ -32,6 +32,24 @@ private slots:
         QCOMPARE(sink.writes.size(),count);
         sink.open=false; QVERIFY(!session.send("abc",false,"none")); QCOMPARE(sink.writes.size(),count);
     }
+
+    void resolvesNumericVariables() {
+        FakeSink sink; SendSession session(sink);
+        const QVariantList variables{QVariantMap{{"name","speed"},{"value","0.20"}},
+                                     QVariantMap{{"name","id"},{"value","26"}}};
+        QVERIFY(session.sendWithVariables("vx:${speed},id:${id}",false,"lf",variables));
+        QCOMPARE(sink.writes.last(),QByteArray("vx:0.20,id:26\n"));
+        QVERIFY(session.sendWithVariables("AA ${id} FF",true,"none",variables));
+        QCOMPARE(sink.writes.last(),QByteArray::fromHex("aa1aff"));
+        const auto count=sink.writes.size();
+        QVERIFY(!session.sendWithVariables("${absent}",false,"none",variables));
+        QVERIFY(!session.sendWithVariables("${speed}",true,"none",variables));
+        auto duplicates=variables;
+        duplicates.append(variables.first());
+        QVERIFY(!session.sendWithVariables("${speed}",false,"none",duplicates));
+        QCOMPARE(sink.writes.size(),count);
+    }
+
     void serialDuplex() {
 #ifndef Q_OS_UNIX
         QSKIP("Linux pseudo-terminal transport check");

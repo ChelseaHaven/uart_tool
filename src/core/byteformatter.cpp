@@ -38,7 +38,9 @@ ByteFormatter::Display ByteFormatter::format(const ReceiveBuffer &buffer, const 
     auto appendRow = [&](const ReceiveBuffer::Batch &batch, const QString &data) {
         if (data.isEmpty()) return;
         if (!display.text.isEmpty() && display.text.back() != '\n') display.text += QLatin1Char('\n');
-        QString prefix = batch.direction == Direction::Rx ? QStringLiteral("[RX] ") : QStringLiteral("[TX] ");
+        QString prefix;
+        if (batch.direction == Direction::Tx)
+            display.txLineStarts.append(int(display.text.size()));
         if (options.timestamps) {
             if (stamp.isEmpty() || stampUs != batch.timestampUs) {
                 stampUs = batch.timestampUs;
@@ -103,6 +105,9 @@ ByteFormatter::Display ByteFormatter::format(const ReceiveBuffer &buffer, const 
     if (display.text.size() > Capacity) {
         const auto firstKept = display.text.indexOf(QLatin1Char('\n'), display.text.size() - Capacity - 1) + 1;
         display.text.remove(0, firstKept);
+        auto &starts = display.txLineStarts;
+        starts.erase(starts.begin(), std::lower_bound(starts.begin(), starts.end(), firstKept));
+        for (auto &start : starts) start -= int(firstKept);
         display.limited = true;
     }
     return display;

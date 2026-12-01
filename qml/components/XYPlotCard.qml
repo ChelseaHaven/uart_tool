@@ -28,19 +28,18 @@ ComponentFrame {
         model: card.channels
         textRole: "name"
         valueRole: "key"
-        currentIndex: indexOfValue(selectedKey)
-        displayText: currentIndex < 0 ? "选择字段" : currentText
+        currentIndex: card.channels.findIndex(channel => channel.key === selectedKey)
+        displayText: card.channels.find(channel => channel.key === selectedKey)?.name ?? "选择字段"
         enabled: count > 0
         implicitHeight: 32
     }
 
     headerActions: [
-        AppButton {
+        PlotIconButton {
             id: parameterButton
             objectName: "xyParameters_" + card.instanceId
-            text: "选择参数"
-            implicitWidth: 108
-            implicitHeight: 29
+            description: "选择参数"
+            parametersIcon: true
             onClicked: parameters.open()
         },
         AppButton {
@@ -106,7 +105,7 @@ ComponentFrame {
                 objectName: "xyAxis_" + card.instanceId + "_x"
                 Accessible.name: "X 轴字段"
                 selectedKey: card.xKey
-                onActivated: card.xKey = currentValue
+                onActivated: index => card.xKey = valueAt(index)
             }
         }
         RowLayout {
@@ -116,7 +115,7 @@ ComponentFrame {
                 objectName: "xyAxis_" + card.instanceId + "_y"
                 Accessible.name: "Y 轴字段"
                 selectedKey: card.yKey
-                onActivated: card.yKey = currentValue
+                onActivated: index => card.yKey = valueAt(index)
             }
         }
     }

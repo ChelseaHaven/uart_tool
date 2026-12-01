@@ -1,6 +1,7 @@
 #include "receivesession.h"
 #include <QVector>
-#include <chrono>
+#include <algorithm>
+#include "core/receivetime.h"
 
 namespace {
 // Longest suffix of the previous view that is a prefix of the next view.
@@ -30,19 +31,17 @@ ReceiveSession::ReceiveSession(ByteSource &source, QObject *parent) : QObject(pa
     connect(&m_displayTimer, &QTimer::timeout, this, &ReceiveSession::flush);
     m_displayTimer.start();
 }
-void ReceiveSession::acceptBytes(const QByteArray &bytes) {
+void ReceiveSession::acceptBytes(const QByteArray &bytes, qint64, qint64 utcUs) {
     if (bytes.isEmpty()) return;
-    appendLog(bytes, ReceiveBuffer::Direction::Rx);
+    appendLog(bytes, ReceiveBuffer::Direction::Rx, utcUs);
     m_received += static_cast<qulonglong>(bytes.size());
     emit rawBytesReceived(bytes);
 }
 void ReceiveSession::recordTransmission(const QByteArray &bytes) {
-    if (!bytes.isEmpty()) appendLog(bytes, ReceiveBuffer::Direction::Tx);
+    if (!bytes.isEmpty()) appendLog(bytes, ReceiveBuffer::Direction::Tx, ReceiveTime::utcUs());
 }
-void ReceiveSession::appendLog(const QByteArray &bytes, ReceiveBuffer::Direction direction) {
-    const auto now = std::chrono::system_clock::now().time_since_epoch();
-    const auto timestampUs = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
-    m_buffer.append(bytes, timestampUs, direction);
+void ReceiveSession::appendLog(const QByteArray &bytes, ReceiveBuffer::Direction direction, qint64 utcUs) {
+    m_buffer.append(bytes, utcUs < 0 ? ReceiveTime::utcUs() : utcUs, direction);
     m_dirty = true;
 }
 void ReceiveSession::flush() {
@@ -59,12 +58,21 @@ void ReceiveSession::publish(bool reset) {
     m_displayLimited = display.limited;
     updateCacheLimit();
     const qsizetype retained = reset ? 0 : retainedPrefix(m_published, next);
-    const int removed = reset ? 0 : int(m_published.size() - retained);
+    const int removed = int(m_published.size() - retained);
+    const auto &txStarts = display.txLineStarts;
+    if (!reset && retained > 0) {
+        const auto oldBegin = std::lower_bound(m_txLineStarts.cbegin(), m_txLineStarts.cend(), removed);
+        const auto newEnd = std::lower_bound(txStarts.cbegin(), txStarts.cend(), retained);
+        reset = !std::equal(oldBegin, m_txLineStarts.cend(), txStarts.cbegin(), newEnd,
+                            [removed](int previous, int current) { return previous - removed == current; });
+    }
     const QString inserted = reset ? next : next.sliced(retained);
     const bool changed = next != m_published;
-    m_published = next; m_dirty = false; m_forceReset = false;
+    m_published = next;
+    m_txLineStarts = txStarts;
+    m_dirty = false; m_forceReset = false;
     if (changed || reset) {
-        emit displayUpdate(inserted, removed, reset);
+        emit displayUpdate(inserted, reset ? 0 : removed, reset);
         emit displayTextChanged();
     }
 }

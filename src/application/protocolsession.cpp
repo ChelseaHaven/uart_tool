@@ -4,6 +4,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QDateTime>
+#include <QCollator>
+#include <QLocale>
+#include <algorithm>
 #include <cmath>
 namespace {
 QString scalarText(const QVariant &value) {
@@ -22,10 +25,19 @@ QString preview(const QVariant &value,int count) {
     }
     return scalarText(value);
 }
+
+void storeBinaryConfiguration(QSettings &settings, const BinaryConfig &config, const QString &name) {
+    auto saved = config.toMap();
+    saved["templateName"] = name;
+    settings.setValue("protocols/binaryConfiguration",
+                      QJsonDocument(QJsonObject::fromVariantMap(saved)).toJson(QJsonDocument::Compact));
+}
 }
 ProtocolSession::ProtocolSession(QObject *parent):QObject(parent) {
     for(const auto &p:m_catalog.all()) m_choices.append(QVariantMap{{"id",p.id},{"name",p.name},{"description",p.description}});
-    QSettings store; const auto saved=store.value("protocols/binaryConfiguration").toByteArray();
+    QSettings store;
+    m_dictionaryAllowedFields=store.value("protocols/dictionaryFieldAllowlist").toStringList();
+    const auto saved=store.value("protocols/binaryConfiguration").toByteArray();
     if(!saved.isEmpty()) {
         QJsonParseError error; const auto doc=QJsonDocument::fromJson(saved,&error);
         const auto configuration = doc.object().toVariantMap();
@@ -37,6 +49,7 @@ ProtocolSession::ProtocolSession(QObject *parent):QObject(parent) {
         }
     }
     rebuildBinaryChannels(true);
+    selectProtocol(store.value("protocols/selectedProtocolId", QStringLiteral("none")).toString());
     m_publishTimer.setInterval(50);
     connect(&m_publishTimer,&QTimer::timeout,this,&ProtocolSession::publish); m_publishTimer.start();
 }
@@ -76,6 +89,7 @@ bool ProtocolSession::selectBinaryCommand(int blockIndex,const QString &value) {
     // Selection is session state; template files are only changed by an explicit save.
     BinaryConfig candidate; if(!BinaryConfig::fromMap(configuration,candidate,error)) return false;
     candidate.templateId=m_binary.templateId; m_binary=candidate;
+    m_binaryCommandChanged=true;
     rebuildBinaryChannels(true); emit configurationChanged();
     if(m_selected=="binary") reset();
     return true;
@@ -128,6 +142,7 @@ bool ProtocolSession::selectBinaryChannel(const QString &id) {
     const auto *state=m_binaryChannels.get(id); if(!state) return false;
     if(id==m_selectedBinaryChannel) return true;
     m_selectedBinaryChannel=id; m_binary.commandValue=state->definition.configuration.commandValue;
+    m_binaryCommandChanged=true;
     m_binaryChannels.reset(); m_channelVersion=0;
     for(auto &value:m_binary.structure) {
         auto block=value.toMap();
@@ -142,26 +157,60 @@ bool ProtocolSession::selectProtocol(const QString &id) {
     if(m_selected==id) return true;
     m_selected=id; emit selectionChanged(); reset(); return true;
 }
+QString ProtocolSession::setDictionaryFieldAllowlist(const QString &text) {
+    QStringList fields;
+    for(const auto &raw:text.split(',')) {
+        const auto field=raw.trimmed();
+        if(field.isEmpty()) continue;
+        if(field.size()>64 || field.contains(':')
+            || std::any_of(field.cbegin(),field.cend(),[](QChar c) {
+                return c.isNull() || c.category()==QChar::Other_Control;
+            })) return QStringLiteral("字段名无效，最多 64 个字符且不能包含冒号或换行。");
+        if(fields.contains(field)) return QStringLiteral("字段名重复：%1").arg(field);
+        if(fields.size()>=MaxDictionaryFields) return QStringLiteral("最多只能设置 %1 个字段名。").arg(MaxDictionaryFields);
+        fields.append(field);
+    }
+    if(fields==m_dictionaryAllowedFields) return {};
+    QSettings settings;
+    settings.setValue("protocols/dictionaryFieldAllowlist",fields);
+    settings.sync();
+    if(settings.status()!=QSettings::NoError) return QStringLiteral("无法保存字段名单，请检查用户配置目录权限。");
+    m_dictionaryAllowedFields=fields;
+    emit dictionaryConfigurationChanged();
+    if(m_selected=="keyvalue") reset();
+    return {};
+}
+void ProtocolSession::saveSelection() const {
+    QSettings settings;
+    settings.setValue("protocols/selectedProtocolId", m_selected);
+    if (m_binaryCommandChanged)
+        storeBinaryConfiguration(settings, m_binary, m_binaryTemplateName);
+    settings.sync();
+}
 bool ProtocolSession::applyBinaryConfiguration(const QVariantMap &configuration) {
     BinaryConfig candidate; QString error;
     if(!BinaryConfig::fromMap(configuration,candidate,error)) { m_configError=error; emit configurationErrorChanged(); return false; }
     const auto name = m_templates.nameForId(candidate.templateId);
-    auto saved = candidate.toMap();
-    saved["templateName"] = name;
     QSettings store;
-    store.setValue("protocols/binaryConfiguration",QJsonDocument(QJsonObject::fromVariantMap(saved)).toJson(QJsonDocument::Compact));
+    storeBinaryConfiguration(store, candidate, name);
     store.sync();
     if(store.status()!=QSettings::NoError) { m_configError=QStringLiteral("无法保存配置，请检查当前用户配置目录的写权限"); emit configurationErrorChanged(); return false; }
+    m_binaryCommandChanged=false;
     m_binary=candidate; m_binaryTemplateName=name; rebuildBinaryChannels(true); m_configError.clear(); emit configurationErrorChanged(); emit configurationChanged();
     if(m_selected=="binary") reset();
     return true;
 }
-void ProtocolSession::feedBytes(const QByteArray &bytes) {
+void ProtocolSession::feedBytes(const QByteArray &bytes, qint64 receivedNs) {
     if(bytes.isEmpty()) return;
-    if(m_selected=="binary") { m_binaryChannels.feed(m_selectedBinaryChannel,bytes,[this](const DecodedFrame &frame) { emit frameDecoded(frame); }); syncChannel(); m_dirty=true; return; }
+    if(m_selected=="binary") {
+        m_binaryChannels.feed(m_selectedBinaryChannel,bytes,[this,receivedNs](const DecodedFrame &frame) {
+            emit frameDecoded(frame,receivedNs);
+        });
+        syncChannel(); m_dirty=true; return;
+    }
     if(!m_parser) return;
-    m_parser->feed(bytes,[this](DecodedFrame frame) {
-        emit frameDecoded(frame);
+    m_parser->feed(bytes,[this,receivedNs](DecodedFrame frame) {
+        emit frameDecoded(frame,receivedNs);
         storeLatestFrame(std::move(frame)); ++m_frames;
         m_lastTime=QDateTime::currentDateTime().toString("HH:mm:ss.zzz"); m_frameDirty=true;
     });
@@ -198,9 +247,35 @@ void ProtocolSession::publishFrame() {
         emit latestFrameAboutToChange();
         m_latestRows.clear();
         if(!m_latest.messageName.isEmpty()) m_latestRows.append(QVariantMap{{"name",QStringLiteral("消息类型")},{"type","message"},{"value",m_latest.messageName},{"valueText",m_latest.messageName},{"byteCount",0},{"elementCount",1}});
-        for(const auto &field:m_latest.fields) m_latestRows.append(QVariantMap{{"name",field.name},{"type",field.type},
-            {"value",field.value},{"valueText",preview(field.value,field.elementCount)},
-            {"byteCount",field.byteCount},{"elementCount",field.elementCount}});
+        const auto appendField=[this](const DecodedField &field) {
+            m_latestRows.append(QVariantMap{{"name",field.name},{"type",field.type},
+                {"value",field.value},{"valueText",preview(field.value,field.elementCount)},
+                {"byteCount",field.byteCount},{"elementCount",field.elementCount}});
+        };
+        if(m_selected=="keyvalue" && !m_dictionaryAllowedFields.isEmpty()) {
+            // Presentation follows the configured list, independently of arrival order.
+            for(const auto &name:m_dictionaryAllowedFields) {
+                const auto found=m_dictionaryFieldIndices.constFind(name);
+                if(found!=m_dictionaryFieldIndices.cend()) appendField(m_latest.fields[*found]);
+            }
+        } else if(m_selected=="keyvalue") {
+            static const QCollator names=[] {
+                QCollator collator(QLocale(QLocale::English));
+                collator.setNumericMode(true);
+                collator.setCaseSensitivity(Qt::CaseInsensitive);
+                return collator;
+            }();
+            QVector<const DecodedField *> ordered;
+            ordered.reserve(m_latest.fields.size());
+            for(const auto &field:m_latest.fields) ordered.append(&field);
+            std::sort(ordered.begin(),ordered.end(),[](const auto *left,const auto *right) {
+                const int comparison=names.compare(left->name,right->name);
+                return comparison ? comparison<0 : left->name<right->name;
+            });
+            for(const auto *field:ordered) appendField(*field);
+        } else {
+            for(const auto &field:m_latest.fields) appendField(field);
+        }
         m_frameDirty=false; emit latestFrameChanged();
  }
 void ProtocolSession::setDisplayPaused(bool paused) {
@@ -210,7 +285,9 @@ void ProtocolSession::setDisplayPaused(bool paused) {
 }
 void ProtocolSession::reset() {
     emit latestFrameAboutToChange();
-    m_parser=m_selected=="binary"?nullptr:makeProtocolParser(m_selected,m_binary); m_frames=0;
+    m_parser=m_selected=="binary"?nullptr:m_selected=="keyvalue"
+        ?makeKeyValueParser(QSet<QString>(m_dictionaryAllowedFields.cbegin(),m_dictionaryAllowedFields.cend()))
+        :makeProtocolParser(m_selected,m_binary); m_frames=0;
     m_binaryChannels.reset(); m_channelVersion=0;
     m_latest={}; m_dictionaryFieldIndices.clear(); m_latestRows.clear(); m_lastTime.clear(); m_dirty=true; m_frameDirty=false;
     publish(); emit latestFrameChanged(); emit sessionReset();

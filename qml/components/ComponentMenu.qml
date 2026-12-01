@@ -84,6 +84,44 @@ Item {
                     }
                 }
             }
+            MenuTile {
+                objectName: "keyBindingsComponent"; componentType: "key-bindings"; title: "按键绑定"
+                thumbnail: Rectangle {
+                    radius: 6; color: Theme.input; border.color: Theme.border
+                    Column {
+                        anchors.centerIn: parent; spacing: 4
+                        Repeater {
+                            model: [["W"], ["A", "S", "D"]]
+                            Row {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                spacing: 4
+                                required property var modelData
+                                Repeater {
+                                    model: modelData
+                                    Rectangle {
+                                        required property string modelData
+                                        width: 28; height: 25; radius: 4
+                                        color: Theme.panel; border.color: Theme.border
+                                        Text { anchors.centerIn: parent; text: modelData; color: Theme.text; font.pixelSize: 12 }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            MenuTile {
+                objectName: "globalVariablesComponent"; componentType: "global-variables"; title: "全局变量"
+                thumbnail: Rectangle {
+                    radius: 6; color: Theme.input; border.color: Theme.border
+                    RowLayout {
+                        anchors.fill: parent; anchors.margins: 12
+                        Text { text: "speed"; color: Theme.text; font.pixelSize: 13 }
+                        Item { Layout.fillWidth: true }
+                        Text { text: "0.20"; color: Theme.accentText; font.family: "monospace"; font.pixelSize: 13 }
+                    }
+                }
+            }
         }
     }
     Window {

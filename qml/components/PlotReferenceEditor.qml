@@ -9,6 +9,7 @@ RowLayout {
     required property string label
     required property bool lineEnabled
     required property real value
+    property int valueWidth: 86
     signal enabledEdited(bool enabled)
     signal valueEdited(real value)
 
@@ -24,7 +25,8 @@ RowLayout {
     Text { text: editor.axis + " ="; color: Theme.secondary }
     AppTextField {
         objectName: "plotReferenceValue_" + editor.nameSuffix
-        Layout.preferredWidth: 86
+        Layout.preferredWidth: editor.valueWidth
+        Layout.minimumWidth: 0
         enabled: editor.lineEnabled
         Accessible.name: editor.label + "数值"
         selectByMouse: true

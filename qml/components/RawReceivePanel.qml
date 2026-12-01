@@ -10,19 +10,14 @@ Item {
     property bool autoScroll: true
     property bool updatingText: false
     property bool pendingRefresh: true
-    readonly property bool followLive: autoScroll && !output.selecting
-        && (!output.hasSelection || (!output.activeFocus && !output.copyMenuOpen))
-    LogDocumentSettings { document: output.textDocument; rxColor: Theme.accentText; txColor: Theme.logTx }
+    readonly property bool followLive: autoScroll && !output.selecting && !output.copyMenuOpen
+        && (!output.hasSelection || !output.activeFocus)
+    LogDocumentSettings { id: logSettings; document: output.textDocument; rxColor: Theme.accentText; txColor: Theme.logTx }
     onAutoScrollChanged: { if(autoScroll) Qt.callLater(scrollToEnd) }
     onVisibleChanged: { if(visible && pendingRefresh) Qt.callLater(refreshSnapshot) }
     Component.onCompleted: refreshSnapshot()
     ColumnLayout {
         anchors.fill: parent; spacing: 12
-        Rectangle {
-            visible: panel.session.cacheLimited; Layout.fillWidth: true; implicitHeight: warning.implicitHeight+16
-            radius: 5; color: Theme.warningSurface
-            Text { id: warning; anchors.fill: parent; anchors.margins: 8; wrapMode: Text.WordWrap; text: "历史内容已达到上限，当前仅保留最近的数据。原始缓存上限为 256 KiB。"; color: Theme.warning; font.pixelSize: 11 }
-        }
         Rectangle {
             id: outputPanel; clip: true; Layout.fillWidth: true; Layout.fillHeight: true
             color: Theme.input; radius: 7; border.color: Theme.border
@@ -45,6 +40,9 @@ Item {
                     height: Math.max(logScroll.height,implicitHeight)
                     font.pixelSize: 13; padding: 14
                     Accessible.name: "串口收发记录"
+                    onCopyMenuOpenChanged: {
+                        if (!copyMenuOpen && panel.pendingRefresh) Qt.callLater(panel.refreshSnapshot)
+                    }
                 }
             }
             Column {
@@ -81,10 +79,11 @@ Item {
         if(panel.followLive && !panel.updatingText) panel.scrollToEnd()
     }
     function refreshSnapshot() {
-        if(!panel.visible) return
+        if(!panel.visible || output.copyMenuOpen) return
         const oldY=logScroll.contentY
         panel.updatingText=true
-        output.text=panel.session.displayText
+        logSettings.setTxLineStarts(panel.session.txLineStarts)
+        logSettings.replaceText(panel.session.displayText)
         panel.pendingRefresh=false
         panel.updatingText=false
         if(panel.followLive) { panel.scrollToEnd(); Qt.callLater(panel.followTail) }
@@ -93,7 +92,7 @@ Item {
     Connections {
         target: panel.session
         function onDisplayUpdate(text, removeCharacters, reset) {
-            if(!panel.visible) { panel.pendingRefresh=true; return }
+            if(!panel.visible || output.copyMenuOpen) { panel.pendingRefresh=true; return }
             if(panel.pendingRefresh) { panel.refreshSnapshot(); return }
             const flick=logScroll
             const oldY=flick.contentY
@@ -101,7 +100,10 @@ Item {
             const caret=output.cursorPosition
             const removedHeight=removeCharacters>0 ? output.positionToRectangle(removeCharacters).y-output.positionToRectangle(0).y : 0
             panel.updatingText=true
-            if(reset) output.text=text
+            logSettings.setTxLineStarts(panel.session.txLineStarts)
+            if(reset) {
+                logSettings.replaceText(text)
+            }
             else {
                 if(removeCharacters>0) output.remove(0,removeCharacters)
                 if(text.length>0) output.insert(output.length,text)

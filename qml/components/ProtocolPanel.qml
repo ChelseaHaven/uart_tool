@@ -6,7 +6,31 @@ Item {
     id: panel
     required property QtObject protocol
     readonly property bool binarySelected: protocol.selectedProtocolId==="binary"
+    readonly property bool dictionarySelected: protocol.selectedProtocolId==="keyvalue"
     readonly property bool hasProtocol: protocol.selectedProtocolId!=="none"
+    property string dictionaryFilterError: ""
+    function applyDictionaryFilter() {
+        dictionaryFilterError=protocol.setDictionaryFieldAllowlist(dictionaryAllowlistInput.text)
+    }
+    function dismissSelections(item, position) {
+        for (const row of fieldsView.contentItem.children) {
+            for(const value of [row.fieldNameEditor,row.fieldEditor]) {
+                if (value && value.hasSelection
+                    && (!item || (!value.contains(value.mapFromItem(item, position))
+                                && !value.containsCopyMenuPoint(item, position))))
+                    value.deselect()
+            }
+        }
+    }
+
+    TapHandler {
+        parent: panel.Window.window ? panel.Window.window.contentItem : panel
+        enabled: panel.visible && displayRows.count > 0
+        acceptedButtons: Qt.LeftButton
+        gesturePolicy: TapHandler.DragThreshold
+        onPressedChanged: { if (pressed) panel.dismissSelections(parent, point.position) }
+    }
+
     ListModel { id: displayRows }
     function updateRows() {
         const values=panel.protocol.latestFields
@@ -18,7 +42,10 @@ Item {
         }
         if(displayRows.count>values.length) displayRows.remove(values.length,displayRows.count-values.length)
     }
-    onVisibleChanged: { if(visible) updateRows() }
+    onVisibleChanged: {
+        if (visible) updateRows()
+        else dismissSelections(null, Qt.point(0, 0))
+    }
     Component.onCompleted: { if(visible) updateRows() }
     ColumnLayout {
         anchors.fill: parent; spacing: 12
@@ -49,10 +76,41 @@ Item {
                 text: "编辑协议"; onClicked: editor.open()
             }
         }
+        RowLayout {
+            objectName: "dictionaryFieldAllowlistRow"
+            visible: panel.dictionarySelected
+            Layout.fillWidth: true
+            spacing: 8
+            Text { text: "字段名单"; color: Theme.text; font.pixelSize: 12 }
+            AppTextField {
+                id: dictionaryAllowlistInput
+                objectName: "dictionaryFieldAllowlistInput"
+                Layout.fillWidth: true
+                placeholderText: "留空接收全部；例如 motor1,motor2,motor3,motor4"
+                text: panel.protocol.dictionaryFieldAllowlist
+                selectByMouse: true
+                maximumLength: 9000
+                onAccepted: panel.applyDictionaryFilter()
+            }
+            AppButton {
+                objectName: "applyDictionaryFieldAllowlist"
+                text: "应用名单"
+                onClicked: panel.applyDictionaryFilter()
+            }
+        }
         Text {
+            visible: panel.dictionarySelected && panel.dictionaryFilterError.length>0
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: panel.dictionaryFilterError
+            color: Theme.error
+            font.pixelSize: 11
+        }
+        Text {
+            objectName: "protocolErrorBanner"
             visible: panel.hasProtocol && text.length>0
             Layout.fillWidth: true; wrapMode: Text.WordWrap
-            text: protocolCombo.errorText || panel.protocol.lastError
+            text: protocolCombo.errorText || (panel.protocol.frameCount===0 ? panel.protocol.lastError : "")
             color: Theme.error; font.pixelSize: 11
         }
         Rectangle {
@@ -80,23 +138,47 @@ Item {
                     required property int elementCount
                     required property int byteCount
                     required property string displayValue
+                    readonly property alias fieldEditor: valueText
+                    readonly property alias fieldNameEditor: nameText
                     width: Math.max(0,ListView.view.width-14); height: Math.max(70,valueText.implicitHeight+42)
                     radius: 6; color: Theme.surface; border.color: Theme.border
                     Column {
                         anchors.fill: parent; anchors.margins: 11; spacing: 6
-                        Text { text: fieldRow.fieldName+"   ·   "+fieldRow.fieldType+"   ·   "+fieldRow.elementCount+" 项 / "+fieldRow.byteCount+" 字节"; color: Theme.secondary; font.pixelSize: 11 }
+                        Row {
+                            width: parent.width
+                            ReceiveTextEdit {
+                                id: nameText; objectName: "decodedFieldName"
+                                width: Math.min(implicitWidth,parent.width)
+                                text: fieldRow.fieldName
+                                wrapMode: TextEdit.NoWrap
+                                clip: true
+                                color: Theme.secondary; font.pixelSize: 11
+                                font.family: fieldMetadata.font.family
+                                Accessible.name: "字段名称"
+                            }
+                            Text {
+                                id: fieldMetadata
+                                width: Math.max(0,parent.width-nameText.width)
+                                text: "   ·   "+fieldRow.fieldType+"   ·   "+fieldRow.elementCount+" 项 / "+fieldRow.byteCount+" 字节"
+                                color: Theme.secondary; font.pixelSize: 11
+                                elide: Text.ElideRight
+                            }
+                        }
                         ReceiveTextEdit {
                             id: valueText; objectName: "decodedValue"
                             width: parent.width
                             font.pixelSize: 14
-                            Binding {
-                                target: valueText; property: "text"
-                                value: fieldRow.displayValue
-                                // Keep the selected value stable while frames continue arriving.
-                                when: !valueText.selecting && (!valueText.hasSelection
-                                    || (!valueText.activeFocus && !valueText.copyMenuOpen))
-                                restoreMode: Binding.RestoreNone
+                            readonly property string receivedValue: fieldRow.displayValue
+                            function refreshValue() {
+                                if (!selecting && !copyMenuOpen && !hasSelection && text !== receivedValue)
+                                    text = receivedValue
                             }
+                            // Selection signals can fire while TextEdit is still updating its document.
+                            onReceivedValueChanged: Qt.callLater(refreshValue)
+                            onSelectingChanged: Qt.callLater(refreshValue)
+                            onHasSelectionChanged: Qt.callLater(refreshValue)
+                            onCopyMenuOpenChanged: Qt.callLater(refreshValue)
+                            Component.onCompleted: refreshValue()
                         }
                     }
                 }

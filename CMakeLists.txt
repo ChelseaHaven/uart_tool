@@ -57,6 +57,7 @@ target_link_libraries(uart_application PUBLIC serial_transport receive_core prot
 qt_add_library(uart_ui STATIC src/presentation/logdocumentsettings.cpp src/presentation/logdocumentsettings.h
     src/presentation/dockwindowcontroller.cpp src/presentation/dockwindowcontroller.h
     src/presentation/sendtimer.h
+    src/presentation/keybindinginput.cpp src/presentation/keybindinginput.h
     src/presentation/componentdragcontroller.cpp src/presentation/componentdragcontroller.h
     src/plotting/interactiveplot.cpp src/plotting/interactiveplot.h
     src/plotting/xyplot.cpp src/plotting/xyplot.h
@@ -71,9 +72,9 @@ set(qml_files
     qml/components/TextEditingMenu.qml qml/components/AppTextField.qml qml/components/AppSpinBox.qml
     qml/components/AppButton.qml qml/components/FieldLabel.qml qml/components/HorizontalToolbar.qml
     qml/components/ConfigCombo.qml qml/components/SerialConfigPanel.qml
-    qml/components/ReceivePanel.qml qml/components/RawReceivePanel.qml qml/components/ReceiveTextEdit.qml qml/components/SendPanel.qml qml/components/SendEndingCombo.qml qml/components/QuickSendCard.qml qml/components/ParameterSendEditor.qml
+    qml/components/ReceivePanel.qml qml/components/RawReceivePanel.qml qml/components/ReceiveTextEdit.qml qml/components/SendPanel.qml qml/components/SendEndingCombo.qml qml/components/QuickSendCard.qml qml/components/KeyBindingCard.qml qml/components/GlobalVariablesCard.qml qml/components/ParameterSendEditor.qml
     qml/components/PlotParametersPopup.qml qml/components/PlotReferenceEditor.qml
-    qml/components/ComponentMenu.qml qml/components/PlotPreview.qml qml/components/XYPlotCard.qml qml/components/ComponentWorkspace.qml qml/components/TimePlotCard.qml
+    qml/components/ComponentMenu.qml qml/components/PlotPreview.qml qml/components/XYPlotCard.qml qml/components/ComponentWorkspace.qml qml/components/TimePlotCard.qml qml/components/PlotIconButton.qml
     qml/components/ProtocolPanel.qml qml/components/ProtocolSelector.qml qml/components/BinaryCommandSelector.qml qml/components/CascadeMenuButton.qml qml/components/BinaryProtocolEditor.qml qml/components/ChecksumRuleEditor.qml qml/components/FrameStructureEditor.qml qml/components/DataFieldsEditor.qml)
 set(qml_icons
     qml/icons/settings.svg qml/icons/record.svg qml/icons/stop-recording.svg

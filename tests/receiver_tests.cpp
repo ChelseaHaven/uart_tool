@@ -7,6 +7,8 @@
 #include <QtTest>
 #include <QSignalSpy>
 #include <QFile>
+#include <QCryptographicHash>
+#include <atomic>
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
@@ -20,7 +22,6 @@
 #include <QFontMetricsF>
 #include <QTextBlock>
 #include <QTextLayout>
-#include <QContextMenuEvent>
 #include <QTemporaryDir>
 #include <QStandardPaths>
 #include <QDir>
@@ -31,6 +32,8 @@
 #include <QWheelEvent>
 #include <cmath>
 #include <limits>
+#include <thread>
+#include <QThread>
 static int templateIndex(ProtocolSession &session,const QString &id) {
     const auto entries=session.templateStore()->entries();
     int index=0;
@@ -116,7 +119,7 @@ private slots:
         ReceiveBuffer b;
         const QByteArray chinese = QStringLiteral("你好\r\n").toUtf8();
         b.append(chinese.left(2)); QCOMPARE(ByteFormatter::format(b,{false,false}).text, QString());
-        b.append(chinese.mid(2)); QCOMPARE(ByteFormatter::format(b,{false,false}).text, QStringLiteral("[RX] 你好\n"));
+        b.append(chinese.mid(2)); QCOMPARE(ByteFormatter::format(b,{false,false}).text, QStringLiteral("你好\n"));
         b.append(QByteArray::fromHex("00ff"));
         QVERIFY(ByteFormatter::format(b,{true,false}).text.endsWith("00 FF"));
         QVERIFY(ByteFormatter::format(b,{false,false}).text.contains(QChar(0x2400)));
@@ -132,7 +135,7 @@ private slots:
         QVERIFY(ByteFormatter::format(b,{true,false}).limited);
         b.append(QByteArray(2*ReceiveBuffer::Capacity,'Z'));
         QCOMPARE(b.size(),ReceiveBuffer::Capacity);
-        QCOMPARE(ByteFormatter::format(b,{false,false}).text,"[RX] "+QString(ReceiveBuffer::Capacity-5,'Z'));
+        QCOMPARE(ByteFormatter::format(b,{false,false}).text,QString(ReceiveBuffer::Capacity,'Z'));
     }
     void invalidParameters() {
         ApplicationServices services;
@@ -161,12 +164,12 @@ private slots:
         const QByteArray utf8=QStringLiteral("分批中文\r\n").toUtf8();
         QVERIFY(p.send(utf8.left(2))); QTRY_COMPARE(c.receivedBytes(),2ULL);
         QTest::qWait(70); QCOMPARE(c.displayText(),QString());
-        QVERIFY(p.send(utf8.mid(2))); QTRY_COMPARE(c.displayText(),QStringLiteral("[RX] 分批中文\n"));
+        QVERIFY(p.send(utf8.mid(2))); QTRY_COMPARE(c.displayText(),QStringLiteral("分批中文\n"));
         QCOMPARE(mirrored,c.displayText());
         c.setHexMode(true);
-        QVERIFY(c.displayText().startsWith("[RX] E5 88\n[RX] 86"));
+        QVERIFY(c.displayText().startsWith("E5 88\n86"));
         QCOMPARE(mirrored,c.displayText());
-        c.setHexMode(false); QCOMPARE(c.displayText(),QStringLiteral("[RX] 分批中文\n"));
+        c.setHexMode(false); QCOMPARE(c.displayText(),QStringLiteral("分批中文\n"));
         c.setDisplayPaused(true); const QString frozen=c.displayText();
         QVERIFY(p.send(QByteArray::fromHex("00ff"))); QTRY_COMPARE(c.receivedBytes(),qulonglong(utf8.size()+2));
         QTest::qWait(80); QCOMPARE(c.displayText(),frozen);
@@ -191,6 +194,71 @@ private slots:
         connection.disconnectPort(); QVERIFY(!connection.connected());
         QVERIFY(connection.openPort(p.path)); QCOMPARE(c.receivedBytes(),0ULL); QVERIFY(connection.errorText().isEmpty());
         p.closeMaster(); QTRY_VERIFY_WITH_TIMEOUT(!connection.connected(),3000); QVERIFY(!connection.errorText().isEmpty());
+#endif
+    }
+    void dictionarySerialIntegrity() {
+#ifndef Q_OS_UNIX
+        QSKIP("Requires a pseudo-terminal");
+#else
+        Pty port; QVERIFY(!port.path.isEmpty());
+        ApplicationServices services;
+        auto &protocol=services.protocolSession();
+        QVERIFY(protocol.setDictionaryFieldAllowlist("seq,motor1,motor2,motor3,motor4").isEmpty());
+        QVERIFY(protocol.selectProtocol("keyvalue"));
+        QVERIFY(services.serialConnection().openPort(port.path));
+        constexpr int frames=10000;
+        QByteArray sentBytes;
+        for(int i=0;i<frames;++i) {
+            sentBytes += "seq:"+QByteArray::number(i);
+            for(int motor=1;motor<=4;++motor)
+                sentBytes += ", motor"+QByteArray::number(motor)+": "+QByteArray::number((i%2001-1000)*motor/1000.,'f',3);
+            sentBytes += "\r\n";
+        }
+        QCryptographicHash receivedHash(QCryptographicHash::Sha256);
+        quint64 receivedBytes=0;
+        int decoded=0;
+        QString mismatch;
+        connect(&services.receiveSession(),&ReceiveSession::rawBytesReceived,this,[&](const QByteArray &bytes) {
+            receivedHash.addData(bytes); receivedBytes+=bytes.size();
+        });
+        connect(&protocol,&ProtocolSession::frameDecoded,this,[&](const DecodedFrame &frame) {
+            if(frame.fields.size()!=5 || frame.fields.first().value.toInt()!=decoded)
+                mismatch=QStringLiteral("frame sequence or schema mismatch at %1").arg(decoded);
+            else for(int motor=1;motor<=4;++motor) {
+                const auto expected=(decoded%2001-1000)*motor/1000.;
+                if(frame.fields.at(motor).value.toDouble()!=expected)
+                    mismatch=QStringLiteral("motor value mismatch at %1 / %2").arg(decoded).arg(motor);
+            }
+            ++decoded;
+        });
+        std::atomic<bool> writeFailed=false;
+        const std::unique_ptr<QThread> writer(QThread::create([&] {
+            constexpr int sizes[]={1,7,64,4096,13,8192,3,31};
+            qsizetype offset=0; int part=0; QElapsedTimer timeout; timeout.start();
+            while(offset<sentBytes.size() && timeout.elapsed()<15000) {
+                const auto size=std::min<qsizetype>(sizes[part++%8],sentBytes.size()-offset);
+                const auto n=::write(port.fd,sentBytes.constData()+offset,size_t(size));
+                if(n>0) offset+=n;
+                else if(errno==EAGAIN || errno==EINTR) QThread::msleep(1);
+                else { writeFailed=true; break; }
+            }
+            if(offset!=sentBytes.size()) writeFailed=true;
+        }));
+        writer->start();
+        // The serial I/O thread must keep collecting while the GUI is stalled.
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        QElapsedTimer wait; wait.start();
+        while(wait.elapsed()<16000 && (writer->isRunning() || receivedBytes<quint64(sentBytes.size())))
+            QTest::qWait(5);
+        writer->wait();
+        QVERIFY(!writeFailed);
+        QCOMPARE(receivedBytes,quint64(sentBytes.size()));
+        QCOMPARE(receivedHash.result(),QCryptographicHash::hash(sentBytes,QCryptographicHash::Sha256));
+        QCOMPARE(decoded,frames);
+        QVERIFY2(mismatch.isEmpty(),qPrintable(mismatch));
+        QCOMPARE(protocol.invalidFrames(),0ULL);
+        QCOMPARE(protocol.discardedBytes(),0ULL);
+        qInfo()<<"Integrity bytes:"<<receivedBytes<<"frames:"<<decoded<<"raw SHA256 and every numeric field match";
 #endif
     }
     void allPortsListed() {
@@ -263,6 +331,60 @@ private slots:
         QVERIFY(connection.ports().isEmpty()); QVERIFY(!button->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(settingsButton,"clicked")); QTRY_VERIFY(!settingsPage->isVisible());
     }
+    void minimizedPlotReception() {
+#ifndef Q_OS_UNIX
+        QSKIP("Requires a pseudo-terminal");
+#else
+        using namespace std::chrono_literals;
+        Pty port;
+        QVERIFY(!port.path.isEmpty());
+        ApplicationServices services;
+        auto &stream=services.numericStream();
+        QVERIFY(services.protocolSession().selectProtocol("csv"));
+        QVERIFY(services.serialConnection().openPort(port.path));
+
+        QQuickWindow window;
+        window.resize(500,350);
+        TimeSeriesPlot plot(window.contentItem());
+        plot.setSize(QSizeF(480,320));
+        plot.setStream(&stream);
+        plot.setChannels({QStringLiteral("3:CH1:-1")});
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        const std::unique_ptr<QThread> sender(QThread::create([fd=port.fd] {
+            const QByteArray packet("1,2,3\n");
+            auto next=std::chrono::steady_clock::now();
+            while(!QThread::currentThread()->isInterruptionRequested()) {
+                ::write(fd,packet.constData(),size_t(packet.size()));
+                next+=10ms;
+                std::this_thread::sleep_until(next);
+            }
+        }));
+        sender->start();
+        QTRY_VERIFY(stream.latestTime()>0.);
+        window.showMinimized();
+        QTest::qWait(250);
+        const auto start=stream.latestTime();
+        // Simulate a compositor stall while the independent sender keeps writing.
+        std::this_thread::sleep_for(750ms);
+        QTRY_VERIFY(stream.latestTime()>start+0.6);
+        QTest::qWait(1500);
+        const auto end=stream.latestTime();
+        const auto samples=stream.points(QStringLiteral("3:CH1:-1"),start,end);
+        QVERIFY(samples.size()>150);
+        double longestGap=0.;
+        for(qsizetype i=1;i<samples.size();++i)
+            longestGap=std::max(longestGap,samples[i].x()-samples[i-1].x());
+        QVERIFY2(longestGap<0.2,qPrintable(QString::number(longestGap)));
+        // Wayland leaves unminimizing to the compositor. Remap the test window.
+        window.hide();
+        window.showNormal();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTRY_VERIFY(stream.latestTime()>end);
+#endif
+    }
+
     void continuousUiReceive() {
 #ifndef Q_OS_UNIX
         QSKIP("Linux pseudo-terminal UI stress test");
@@ -300,6 +422,250 @@ private slots:
         if(baseline) QVERIFY2(peak-baseline<64*1024,"RSS continued growing beyond the bounded-history allowance");
         qInfo()<<"UI soak bytes:"<<sent<<"elapsed ms:"<<timer.elapsed()<<"RSS baseline/peak KiB:"<<baseline<<peak<<"heartbeat:"<<ticks;
 #endif
+    }
+    void keyBindingUi() {
+#ifndef Q_OS_UNIX
+        QSKIP("Requires a pseudo-terminal");
+#else
+        Pty port; QVERIFY(!port.path.isEmpty());
+        ApplicationServices services;
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("sendSession",&services.sendSession());
+        engine.rootContext()->setContextProperty("appSettings",&services.settings());
+        engine.rootContext()->setContextProperty("serialConnection",&services.serialConnection());
+        engine.rootContext()->setContextProperty("receiveSession",&services.receiveSession());
+        engine.rootContext()->setContextProperty("protocolSession",&services.protocolSession());
+        engine.load(QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window=qobject_cast<QQuickWindow *>(engine.rootObjects().first()); QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QTRY_VERIFY(window->isActive());
+        auto *workspace=window->findChild<QQuickItem *>("componentWorkspace"); QVERIFY(workspace);
+        QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",
+            Q_ARG(QVariant,QVariant("key-bindings")),Q_ARG(QVariant,QPointF(32,48))));
+        auto *card=visualItem(workspace,"keyBindingCard_1"); QVERIFY(card);
+        auto *learn=visualItem(card,"learnBindingKey_0"); QVERIFY(learn);
+        auto *run=visualItem(card,"runKeyBindings"); QVERIFY(run);
+        QTRY_VERIFY(learn->width()>20 && learn->height()>15);
+        QTest::qWait(80); // Let the nested control layouts settle.
+        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,learn->mapToScene(learn->boundingRect().center()).toPoint());
+        QTRY_VERIFY(learn->hasActiveFocus());
+        QCOMPARE(card->property("learningRow").toInt(),0);
+        QTest::keyClick(window,Qt::Key_W);
+        QCOMPARE(learn->property("text").toString(),QString("W"));
+        QCOMPARE(learn->width(),learn->height());
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,learn->mapToScene(learn->boundingRect().center()).toPoint());
+        auto *tile=visualItem(card,"bindingTile_0"); QVERIFY(tile);
+        auto *settings=tile->property("settingsPopup").value<QObject *>(); QVERIFY(settings);
+        QTRY_VERIFY(settings->property("opened").toBool());
+        auto *settingsContent=settings->property("contentItem").value<QQuickItem *>(); QVERIFY(settingsContent);
+        auto *command=visualItem(settingsContent,"keyBindingCommand_0"); QVERIFY(command);
+
+        command->forceActiveFocus();
+        QTest::keyClick(window,Qt::Key_G);
+        QTRY_COMPARE(command->property("text").toString(),QString("g"));
+        auto *ending=visualItem(settingsContent,"keyBindingEnding_0"); QVERIFY(ending);
+        QCOMPARE(ending->property("currentValue").toString(),QString("crlf"));
+        auto *interval=visualItem(settingsContent,"keyBindingInterval_0"); QVERIFY(interval);
+        interval->forceActiveFocus();
+        QTest::keyClick(window,Qt::Key_A,Qt::ControlModifier);
+        QTest::keyClick(window,Qt::Key_5);
+        QTest::keyClick(window,Qt::Key_0);
+        QCOMPARE(interval->property("text").toString(),QString("50"));
+        QVERIFY(!run->isEnabled());
+        QVERIFY(services.serialConnection().openPort(port.path));
+        QVERIFY(QMetaObject::invokeMethod(run,"clicked"));
+        QVERIFY(card->property("running").toBool());
+
+        QSignalSpy sent(&services.sendSession(),&SendSession::bytesSubmitted);
+        QTRY_VERIFY(!settings->property("visible").toBool());
+        QTest::keyPress(window,Qt::Key_W);
+        QCOMPARE(sent.size(),1);
+        QCOMPARE(sent.first().first().toByteArray(),QByteArray("g\r\n"));
+        QTRY_VERIFY(sent.size()>=3);
+        QTest::keyRelease(window,Qt::Key_W);
+        const auto count=sent.size();
+        QTest::qWait(180);
+        QCOMPARE(sent.size(),count);
+        QTest::keyClick(window,Qt::Key_W);
+        QCOMPARE(sent.size(),count+1);
+
+        auto *receive=window->findChild<QQuickItem *>("receiveText"); QVERIFY(receive);
+        receive->forceActiveFocus();
+        QTest::keyClick(window,Qt::Key_W);
+        QCOMPARE(sent.size(),count+1);
+        card->forceActiveFocus();
+        QTest::keyClick(window,Qt::Key_Escape);
+        QVERIFY(!card->property("running").toBool());
+
+        auto *mode=visualItem(settingsContent,"keyBindingMode_0"); QVERIFY(mode);
+        const auto switchMode=[&](int index) {
+            QVERIFY(QMetaObject::invokeMethod(mode,"activated",Q_ARG(int,index)));
+        };
+        switchMode(2);
+        QTRY_COMPARE(mode->property("currentText").toString(),QStringLiteral("字典"));
+        QVERIFY(QMetaObject::invokeMethod(run,"clicked"));
+        QVERIFY(!card->property("running").toBool());
+        const auto setParameter=[&](int index,const QString &name,const QString &number) {
+            auto *key=visualItem(settingsContent,"parameterName_"+QString::number(index)); QVERIFY(key);
+            auto *value=visualItem(settingsContent,"parameterValue_"+QString::number(index)); QVERIFY(value);
+            key->setProperty("text",name);
+            value->setProperty("text",number);
+            QVERIFY(QMetaObject::invokeMethod(key,"textEdited"));
+            QVERIFY(QMetaObject::invokeMethod(value,"textEdited"));
+        };
+        QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",
+            Q_ARG(QVariant,QVariant("global-variables")),Q_ARG(QVariant,QPointF(60,265))));
+        auto *variables=visualItem(workspace,"globalVariablesCard_2"); QVERIFY(variables);
+        auto *variableName=visualItem(variables,"parameterName_0"); QVERIFY(variableName);
+        auto *variableValue=visualItem(variables,"parameterValue_0"); QVERIFY(variableValue);
+        variableName->setProperty("text","speed");
+        variableValue->setProperty("text","0.2");
+        QVERIFY(QMetaObject::invokeMethod(variableName,"textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(variableValue,"textEdited"));
+        setParameter(0,"vx","-${speed}");
+        auto *add=visualItem(settingsContent,"addBindingParameter_0"); QVERIFY(add);
+        QVERIFY(QMetaObject::invokeMethod(add,"clicked"));
+        setParameter(1,"vy","-1");
+        switchMode(0);
+        switchMode(2);
+        QVERIFY(QMetaObject::invokeMethod(run,"clicked"));
+        QVERIFY(card->property("running").toBool());
+        QVERIFY(QMetaObject::invokeMethod(card,"maximizeRequested"));
+        QVERIFY(card->property("running").toBool());
+        QVERIFY(QMetaObject::invokeMethod(card,"maximizeRequested"));
+        QVERIFY(QMetaObject::invokeMethod(variables,"maximizeRequested"));
+        QVERIFY(!card->isVisible());
+        QVERIFY(card->property("running").toBool());
+        QVERIFY(QMetaObject::invokeMethod(variables,"maximizeRequested"));
+        card->forceActiveFocus();
+        QTest::keyPress(window,Qt::Key_W);
+        QCOMPARE(sent.size(),count+2);
+        QCOMPARE(sent.last().first().toByteArray(),QByteArray("vx:-0.2,vy:-1\r\n"));
+        variableValue->setProperty("text","0.3");
+        QVERIFY(QMetaObject::invokeMethod(variableValue,"textEdited"));
+        QTRY_COMPARE(sent.last().first().toByteArray(),QByteArray("vx:-0.3,vy:-1\r\n"));
+        const auto updatedCount=sent.size();
+        services.serialConnection().disconnectPort();
+        QVERIFY(!card->property("running").toBool());
+        QTest::qWait(180);
+        QCOMPARE(sent.size(),updatedCount);
+
+        QVERIFY(services.serialConnection().openPort(port.path));
+        QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",
+            Q_ARG(QVariant,QVariant("quick-send")),Q_ARG(QVariant,QPointF(80,400))));
+        auto *quick=visualItem(workspace,"quickSendCard_3"); QVERIFY(quick);
+        auto *quickInput=visualItem(quick,"sendInput"); QVERIFY(quickInput);
+        auto *quickButton=visualItem(quick,"sendButton"); QVERIFY(quickButton);
+        quickInput->setProperty("text","value=${speed}");
+        QVERIFY(QMetaObject::invokeMethod(quickButton,"clicked"));
+        QCOMPARE(sent.last().first().toByteArray(),QByteArray("value=0.3\n"));
+
+        QVERIFY(window->close());
+        const auto layout=services.settings().componentLayouts()->lastLayout();
+        const auto item=layout.value("components").toList().first().toMap();
+        QCOMPARE(item.value("type").toString(),QString("key-bindings"));
+        QCOMPARE(item.value("bindings").toList().first().toMap().value("keyCode").toInt(),int(Qt::Key_W));
+        QCOMPARE(item.value("bindings").toList().first().toMap().value("command").toString(),QString("g"));
+        QCOMPARE(item.value("bindings").toList().first().toMap().value("intervalMs").toInt(),50);
+        const auto savedBinding=item.value("bindings").toList().first().toMap();
+        QCOMPARE(savedBinding.value("mode").toInt(),2);
+        QCOMPARE(savedBinding.value("parameters").toList().size(),2);
+        QCOMPARE(savedBinding.value("parameters").toList().last().toMap().value("name").toString(),QString("vy"));
+        QVERIFY(!item.contains("running"));
+        const auto savedVariables=layout.value("components").toList().at(1).toMap().value("variables").toList();
+        QCOMPARE(savedVariables.first().toMap().value("name").toString(),QString("speed"));
+        QCOMPARE(savedVariables.first().toMap().value("value").toString(),QString("0.3"));
+#endif
+    }
+
+    void keyBindingTileReorder() {
+        ApplicationServices services; QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("sendSession",&services.sendSession());
+        engine.rootContext()->setContextProperty("appSettings",&services.settings());
+        engine.rootContext()->setContextProperty("serialConnection",&services.serialConnection());
+        engine.rootContext()->setContextProperty("receiveSession",&services.receiveSession());
+        engine.rootContext()->setContextProperty("protocolSession",&services.protocolSession());
+        engine.load(QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window=qobject_cast<QQuickWindow *>(engine.rootObjects().first()); QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *workspace=window->findChild<QQuickItem *>("componentWorkspace"); QVERIFY(workspace);
+        QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",
+            Q_ARG(QVariant,QVariant("key-bindings")),Q_ARG(QVariant,QPointF(32,48))));
+        auto *card=visualItem(workspace,"keyBindingCard_1"); QVERIFY(card);
+        const QVariantList rows{
+            QVariantMap{{"keyCode",int(Qt::Key_W)},{"command","forward"},{"mode",0},
+                {"repeat",true},{"intervalMs",100},{"ending","lf"},{"parameters",QVariantList{}}},
+            QVariantMap{{"keyCode",int(Qt::Key_S)},{"command","reverse"},{"mode",0},
+                {"repeat",false},{"intervalMs",200},{"ending","none"},{"parameters",QVariantList{}}}};
+        QVERIFY(QMetaObject::invokeMethod(card,"restoreBindings",Q_ARG(QVariant,rows)));
+        card->parentItem()->setWidth(220);
+        card->parentItem()->setHeight(130);
+        QTest::qWait(80);
+        auto *first=visualItem(card,"learnBindingKey_0"); QVERIFY(first);
+        auto *second=visualItem(card,"learnBindingKey_1"); QVERIFY(second);
+        QCOMPARE(first->size(),QSizeF(38,38));
+        QVERIFY(first->mapRectToItem(card,first->boundingRect()).bottom()<=card->height());
+        const auto start=first->mapToScene(first->boundingRect().center()).toPoint();
+        const auto finish=second->mapToScene(second->boundingRect().center()).toPoint();
+        QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,start);
+        auto *gesture=visualItem(card,"bindingTileGesture_0"); QVERIFY(gesture);
+        QTest::mouseMove(window,start+QPoint(2,1),1);
+        QVERIFY(!gesture->property("sorting").toBool());
+        QTest::mouseMove(window,finish,1);
+        QVERIFY(gesture->property("sorting").toBool());
+        QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,finish);
+        QCOMPARE(card->property("learningRow").toInt(),-1);
+        QVariant snapshot;
+        QVERIFY(QMetaObject::invokeMethod(card,"snapshotBindings",Q_RETURN_ARG(QVariant,snapshot)));
+        const auto saved=snapshot.toList();
+        QCOMPARE(saved.size(),2);
+        QCOMPARE(saved.first().toMap().value("keyCode").toInt(),int(Qt::Key_S));
+        QCOMPARE(saved.first().toMap().value("command").toString(),QString("reverse"));
+        QCOMPARE(saved.last().toMap().value("keyCode").toInt(),int(Qt::Key_W));
+        QCOMPARE(saved.last().toMap().value("intervalMs").toInt(),100);
+        auto *tile=visualItem(card,"bindingTile_1"); QVERIFY(tile);
+        auto *settings=tile->property("settingsPopup").value<QObject *>(); QVERIFY(settings);
+        first=visualItem(card,"learnBindingKey_1"); QVERIFY(first);
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,first->mapToScene(first->boundingRect().center()).toPoint());
+        QTRY_VERIFY(settings->property("opened").toBool());
+        auto *otherTile=visualItem(card,"bindingTile_0"); QVERIFY(otherTile);
+        auto *otherSettings=otherTile->property("settingsPopup").value<QObject *>(); QVERIFY(otherSettings);
+        auto *otherKey=visualItem(card,"learnBindingKey_0"); QVERIFY(otherKey);
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,otherKey->mapToScene(otherKey->boundingRect().center()).toPoint());
+        QTRY_VERIFY(otherSettings->property("opened").toBool());
+        QTRY_VERIFY(!settings->property("visible").toBool());
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,first->mapToScene(first->boundingRect().center()).toPoint());
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QTRY_VERIFY(!otherSettings->property("visible").toBool());
+        QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",
+            Q_ARG(QVariant,QVariant("key-bindings")),Q_ARG(QVariant,QPointF(32,260))));
+        auto *secondCard=visualItem(workspace,"keyBindingCard_2"); QVERIFY(secondCard);
+        QTest::qWait(60);
+        auto *secondTile=visualItem(secondCard,"bindingTile_0"); QVERIFY(secondTile);
+        auto *secondSettings=secondTile->property("settingsPopup").value<QObject *>(); QVERIFY(secondSettings);
+        auto *secondKey=visualItem(secondCard,"learnBindingKey_0"); QVERIFY(secondKey);
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,secondKey->mapToScene(secondKey->boundingRect().center()).toPoint());
+        QTRY_VERIFY(secondSettings->property("opened").toBool());
+        QTRY_VERIFY(!settings->property("visible").toBool());
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,first->mapToScene(first->boundingRect().center()).toPoint());
+        QTRY_VERIFY(settings->property("opened").toBool());
+        QTRY_VERIFY(!secondSettings->property("visible").toBool());
+
+        QVERIFY(QMetaObject::invokeMethod(settings,"close"));
+        QTRY_VERIFY(!settings->property("visible").toBool());
+        auto *remove=visualItem(card,"deleteBinding_1"); QVERIFY(remove);
+        QTest::mouseMove(window,card->mapToScene(QPointF(card->width()-5,card->height()-5)).toPoint());
+        QTRY_VERIFY(!remove->isVisible());
+        QTest::mouseMove(window,first->mapToScene(first->boundingRect().center()).toPoint());
+        QTRY_VERIFY(remove->isVisible());
+        QCOMPARE(remove->property("text").toString(),QString("×"));
+        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,remove->mapToScene(remove->boundingRect().center()).toPoint());
+        QVERIFY(QMetaObject::invokeMethod(card,"snapshotBindings",Q_RETURN_ARG(QVariant,snapshot)));
+        QCOMPARE(snapshot.toList().size(),1);
+        QCOMPARE(snapshot.toList().first().toMap().value("keyCode").toInt(),int(Qt::Key_S));
     }
     void serialSendUi() {
 #ifndef Q_OS_UNIX
@@ -389,7 +755,7 @@ private slots:
         auto *logView=visualItem(receive,"receiveText"); QVERIFY(logView);
         auto *rxFilter=visualItem(receive,"receiveRxFilter"); QVERIFY(rxFilter);
         auto *txFilter=visualItem(receive,"receiveTxFilter"); QVERIFY(txFilter);
-        const QString allTraffic="[TX] E4 BD A0 E5 A5 BD 0D 0A\n[TX] 00 FF 7F\n[RX] 6F 6B 0A";
+        const QString allTraffic="E4 BD A0 E5 A5 BD 0D 0A\n00 FF 7F\n6F 6B 0A";
         QTRY_COMPARE(logView->property("text").toString(),allTraffic);
         auto *document=logView->property("textDocument").value<QQuickTextDocument *>()->textDocument();
         const auto colorAt = [&](int block) {
@@ -404,40 +770,22 @@ private slots:
             QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,filter->mapToScene(QPointF(12,filter->height()/2)).toPoint());
         };
         toggle(txFilter);
-        QTRY_COMPARE(logView->property("text").toString(),QString("[RX] 6F 6B 0A"));
+        QTRY_COMPARE(logView->property("text").toString(),QString("6F 6B 0A"));
         toggle(rxFilter);
         QTRY_VERIFY(logView->property("text").toString().isEmpty());
         toggle(txFilter);
-        QTRY_COMPARE(logView->property("text").toString(),QString("[TX] E4 BD A0 E5 A5 BD 0D 0A\n[TX] 00 FF 7F"));
+        QTRY_COMPARE(logView->property("text").toString(),QString("E4 BD A0 E5 A5 BD 0D 0A\n00 FF 7F"));
         toggle(rxFilter);
         QTRY_COMPARE(logView->property("text").toString(),allTraffic);
         QCOMPARE(log.receivedBytes(),3ULL);
         log.setHexMode(false);
-        QTRY_VERIFY(logView->property("text").toString().startsWith(QStringLiteral("[TX] 你好\n")));
+        QTRY_VERIFY(logView->property("text").toString().startsWith(QStringLiteral("你好\n")));
+        QVERIFY(p.send("[TX] device payload\n"));
+        QTRY_VERIFY(logView->property("text").toString().endsWith("[TX] device payload\n"));
+        QTRY_COMPARE(colorAt(document->blockCount()-2),QColor("#167c8a"));
 
         mode->setProperty("currentIndex",2);
         ending->setProperty("currentIndex",1);
-        auto *rename=visualItem(card,"renameQuickSend"); QVERIFY(rename);
-        window->requestActivate();
-        QTRY_VERIFY_WITH_TIMEOUT(window->isActive(),1500);
-        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,rename->mapToScene(QPointF(20,12)).toPoint());
-        QQuickItem *name=nullptr;
-        QTRY_VERIFY_WITH_TIMEOUT((name=visualItem(card,"quickSendName")) && name->hasActiveFocus(),1500);
-        QVERIFY(std::abs(name->mapToScene(QPointF()).y()-rename->mapToScene(QPointF()).y())<=1);
-        QVERIFY(name->mapToScene(QPointF(name->width(),0)).x()<rename->mapToScene(QPointF()).x());
-        name->setProperty("text",QStringLiteral("轮速 PID"));
-        QTest::keyClick(window,Qt::Key_Return);
-        QCOMPARE(card->property("title").toString(),QStringLiteral("轮速 PID"));
-        QTRY_VERIFY_WITH_TIMEOUT(!visualItem(card,"quickSendName"),1500);
-
-        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,rename->mapToScene(QPointF(20,12)).toPoint());
-        QTRY_VERIFY_WITH_TIMEOUT((name=visualItem(card,"quickSendName")) && name->hasActiveFocus(),1500);
-        QCOMPARE(name->property("selectedText").toString(),QStringLiteral("轮速 PID"));
-        name->setProperty("text","ignored");
-        QTest::keyClick(window,Qt::Key_Escape);
-        QTRY_VERIFY_WITH_TIMEOUT(!visualItem(card,"quickSendName"),1500);
-        QCOMPARE(card->property("title").toString(),QStringLiteral("轮速 PID"));
-
         auto *add=visualItem(card,"addSendParameter"); QVERIFY(add);
         QVERIFY(QMetaObject::invokeMethod(add,"clicked"));
         QVERIFY(QMetaObject::invokeMethod(add,"clicked"));
@@ -471,13 +819,20 @@ private slots:
         QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,step->mapToScene(QPointF(20,12)).toPoint());
         QTRY_VERIFY_WITH_TIMEOUT(step->hasActiveFocus(),1500);
         step->setProperty("text","0.2");
+        auto *minimum=kp->findChild<QQuickItem *>("parameterMinimumInput"); QVERIFY(minimum);
+        auto *maximum=kp->findChild<QQuickItem *>("parameterMaximumInput"); QVERIFY(maximum);
+        minimum->setProperty("text","1.4");
+        maximum->setProperty("text","1.2");
+        QTest::keyClick(window,Qt::Key_Return);
+        QVERIFY(step->isVisible());
+        minimum->setProperty("text","1");
         QTest::keyClick(window,Qt::Key_Return);
         QCOMPARE(kp->property("stepText").toString(),QStringLiteral("0.2"));
         QCOMPARE(ki->property("stepText").toString(),QStringLiteral("0.1"));
         QTRY_VERIFY(!step->isVisible());
-        const auto wheelAt=[&](QQuickItem *field) {
+        const auto wheelAt=[&](QQuickItem *field, int delta=120) {
             const QPointF center(field->width()/2,field->height()/2);
-            QWheelEvent wheel(field->mapToScene(center),field->mapToGlobal(center),{},QPoint(0,120),
+            QWheelEvent wheel(field->mapToScene(center),field->mapToGlobal(center),{},QPoint(0,delta),
                               Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
             QCoreApplication::sendEvent(window,&wheel);
         };
@@ -490,6 +845,12 @@ private slots:
         QCOMPARE(ki->property("text").toString(),QStringLiteral("0.05"));
         wheelAt(kp);
         QTRY_COMPARE(kp->property("text").toString(),QStringLiteral("1.2"));
+        wheelAt(kp,240);
+        QCOMPARE(kp->property("text").toString(),QStringLiteral("1.2"));
+        wheelAt(kp,-240);
+        QCOMPARE(kp->property("text").toString(),QStringLiteral("1"));
+        wheelAt(kp);
+        QCOMPARE(kp->property("text").toString(),QStringLiteral("1.2"));
         QCOMPARE(collect(),expected); // Adjusting a value must never send data.
 
         auto *firstUp=visualItem(card,"moveSendParameterUp_0"); QVERIFY(firstUp && !firstUp->isEnabled());
@@ -498,6 +859,8 @@ private slots:
                           secondUp->mapToScene(QPointF(secondUp->width()/2,secondUp->height()/2)).toPoint());
         auto *movedValue=visualItem(card,"parameterValue_1"); QVERIFY(movedValue);
         QCOMPARE(movedValue->property("stepText").toString(),QStringLiteral("0.2"));
+        QCOMPARE(movedValue->property("minimumText").toString(),QStringLiteral("1"));
+        QCOMPARE(movedValue->property("maximumText").toString(),QStringLiteral("1.2"));
 
         const QByteArray command="ki:0.05,kp:1.2,kd:0.01";
         QTRY_VERIFY(button->isEnabled());
@@ -541,8 +904,8 @@ private slots:
         clickSend(button);
         QCOMPARE(button->property("text").toString(),QStringLiteral("停止"));
         QTRY_VERIFY_WITH_TIMEOUT(collect().mid(start).startsWith(command+'\n'+command+'\n'),1500);
-        edit("parameterValue_1","1.4");
-        QTRY_VERIFY_WITH_TIMEOUT(collect().mid(start).contains("ki:0.05,kp:1.4,kd:0.01\n"),1500);
+        edit("parameterValue_1","0.8");
+        QTRY_VERIFY_WITH_TIMEOUT(collect().mid(start).contains("ki:0.05,kp:1,kd:0.01\n"),1500);
         services.serialConnection().disconnectPort();
         verifyStopped(button);
         QVERIFY(!button->isEnabled());
@@ -553,7 +916,7 @@ private slots:
         QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,resizePoint);
         QTest::mouseMove(window,narrowPoint,1);
         QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,narrowPoint);
-        QTRY_COMPARE(card->width(),384.0);
+        QTRY_COMPARE(card->width(),320.0);
         QVERIFY(qAbs(add->mapToScene(QPointF(0,add->height()/2)).y()
                     -button->mapToScene(QPointF(0,button->height()/2)).y())<1.0);
 
@@ -577,6 +940,68 @@ private slots:
         window->close();
 #endif
     }
+    void compactSendGeometry() {
+        ApplicationServices services; QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("numericStream",&services.numericStream());
+        engine.rootContext()->setContextProperty("appSettings",&services.settings());
+        engine.rootContext()->setContextProperty("serialConnection",&services.serialConnection());
+        engine.rootContext()->setContextProperty("receiveSession",&services.receiveSession());
+        engine.rootContext()->setContextProperty("protocolSession",&services.protocolSession());
+        engine.rootContext()->setContextProperty("sendSession",&services.sendSession());
+        engine.load(QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window=qobject_cast<QQuickWindow *>(engine.rootObjects().first()); QVERIFY(window);
+        QTRY_VERIFY(window->isExposed());
+        auto *workspace=window->findChild<QQuickItem *>("componentWorkspace"); QVERIFY(workspace);
+        auto *dock=window->findChild<QQuickItem *>("componentsDock"); QVERIFY(dock);
+        auto *importButton=window->findChild<QQuickItem *>("importComponentLayout"); QVERIFY(importButton);
+        auto *exportButton=window->findChild<QQuickItem *>("exportComponentLayout"); QVERIFY(exportButton);
+        QTest::qWait(60);
+        const auto importRect=importButton->mapRectToItem(dock,importButton->boundingRect());
+        const auto exportRect=exportButton->mapRectToItem(dock,exportButton->boundingRect());
+        QVERIFY(importRect.top()>=0 && importRect.bottom()<=34);
+        QVERIFY(exportRect.top()>=0 && exportRect.bottom()<=34);
+        auto *dragHandle=window->findChild<QQuickItem *>("componentsDragHandle"); QVERIFY(dragHandle);
+        QVERIFY(dragHandle->width()<=importRect.left());
+
+        const QVariantMap layout{{"stackOrder",QVariantList{0,1}},{"maximizedIndex",-1},{"scrollX",0},{"scrollY",0},{"components",QVariantList{
+            QVariantMap{{"type","quick-send"},{"x",0},{"y",0},{"width",280},{"height",130}},
+            QVariantMap{{"type","global-variables"},{"x",340},{"y",0},{"width",240},{"height",130}}}}};
+        QVERIFY(QMetaObject::invokeMethod(workspace,"restoreLayout",Q_ARG(QVariant,layout)));
+        auto *quick=visualItem(workspace,"quickSendCard_1"); QVERIFY(quick);
+        auto *global=visualItem(workspace,"globalVariablesCard_2"); QVERIFY(global);
+        auto inside=[](QQuickItem *card,QQuickItem *child) {
+            if(!child) return false;
+            const auto rect=child->mapRectToItem(card,child->boundingRect());
+            return rect.left()>=0 && rect.top()>=0 && rect.right()<=card->width()+0.5
+                && rect.bottom()<=card->height()+0.5;
+        };
+        auto *mode=visualItem(quick,"sendMode"); QVERIFY(mode);
+        for(int format=0;format<3;++format) {
+            mode->setProperty("currentIndex",format);
+            QTest::qWait(60);
+            QCOMPARE(quick->width(),format==2 ? 320. : 280.);
+            QVERIFY(inside(quick,visualItem(quick,"sendButton")));
+            QVERIFY(inside(quick,visualItem(quick,"sendEnding")));
+            QVERIFY(inside(quick,visualItem(quick,"timedSendInterval")));
+            const auto sendTop=visualItem(quick,"sendButton")->mapToItem(quick,QPointF()).y();
+            const auto endingTop=visualItem(quick,"sendEnding")->mapToItem(quick,QPointF()).y();
+            QCOMPARE(sendTop,endingTop);
+            QCOMPARE(sendTop,visualItem(quick,"timedSendInterval")->mapToItem(quick,QPointF()).y());
+            if(format==2) {
+                QVERIFY(inside(quick,visualItem(quick,"parameterName_0")));
+                QVERIFY(inside(quick,visualItem(quick,"parameterValue_0")));
+                auto *add=visualItem(quick,"addSendParameter"); QVERIFY(add);
+                QVERIFY(QMetaObject::invokeMethod(add,"clicked"));
+                QTest::qWait(60);
+                QVERIFY(inside(quick,visualItem(quick,"parameterValue_1")));
+                QVERIFY(inside(quick,visualItem(quick,"moveSendParameterUp_1")));
+            }
+        }
+        QVERIFY(inside(global,visualItem(global,"parameterName_0")));
+        QVERIFY(inside(global,visualItem(global,"parameterValue_0")));
+        QVERIFY(inside(global,visualItem(global,"addGlobalVariable")));
+    }
     void componentLayoutRoundTrip() {
         QTemporaryDir temporary; QVERIFY(temporary.isValid());
         const auto file=QUrl::fromLocalFile(temporary.filePath("shared.json"));
@@ -587,17 +1012,18 @@ private slots:
         }
         const QVariantMap send{{"mode",2},{"text","AA 01 FF\n"},{"ending","crlf"},{"repeat",true},{"intervalMs","250"},
             {"parameters",QVariantList{
-                QVariantMap{{"name","kp"},{"value","1.25"},{"step","0.05"}},
+                QVariantMap{{"name","kp"},{"value","1.25"},{"step","0.05"},{"minimum","1"},{"maximum","2"}},
                 QVariantMap{{"name","ki"},{"value","-2e-2"},{"step","0.1"}}}}};
         const QVariantMap layout{{"format","uart-tool.component-layout"},{"version",1},
             {"activeIndex",2},{"maximizedIndex",2},{"scrollX",0},{"scrollY",0},
             {"stackOrder",QVariantList{1,0,2}},
             {"components",QVariantList{
                 QVariantMap{{"type","time-plot"},{"x",15},{"y",28},{"width",400},{"height",230},
-                            {"referenceEnabled",false},{"referenceValue",2.5}},
+                            {"referenceEnabled",false},{"referenceValue",2.5},
+                            {"extraReferenceLines",QVariantList{QVariantMap{{"enabled",true},{"value",3.}},
+                                QVariantMap{{"enabled",false},{"value",-7.}}}}},
                 QVariantMap{{"type","xy-plot"},{"x",85},{"y",99},{"width",330},{"height",220}},
-                QVariantMap{{"type","quick-send"},{"x",175},{"y",188},{"width",410},{"height",280},
-                            {"name",QStringLiteral("轮速参数")},{"send",send}}}}};
+                QVariantMap{{"type","quick-send"},{"x",175},{"y",188},{"width",410},{"height",280},{"send",send}}}}};
         auto configure=[](QQmlApplicationEngine &engine,ApplicationServices &services) {
             engine.rootContext()->setContextProperty("appSettings",&services.settings());
             engine.rootContext()->setContextProperty("serialConnection",&services.serialConnection());
@@ -617,9 +1043,15 @@ private slots:
             QVERIFY(xy->parentItem()->z()<time->parentItem()->z());
             QVERIFY(time->parentItem()->z()<quick->parentItem()->z());
             QVERIFY(quick->property("maximized").toBool());
-            QCOMPARE(quick->property("title").toString(),QStringLiteral("轮速参数"));
-            QVERIFY(!time->property("referenceEnabled").toBool());
-            QCOMPARE(time->property("referenceValue").toDouble(),2.5);
+            QCOMPARE(quick->property("title").toString(),QStringLiteral("快捷发送"));
+            auto *timePlot=visualItem(time,"timePlot_1"); QVERIFY(timePlot);
+            const auto references=timePlot->property("referenceLines").toList();
+            QCOMPARE(references.size(),3);
+            QCOMPARE(references.first().toMap().value("value").toDouble(),2.5);
+            QVERIFY(!references.first().toMap().value("enabled").toBool());
+            QCOMPARE(references.at(1).toMap().value("value").toDouble(),3.);
+            QCOMPARE(references.last().toMap().value("value").toDouble(),-7.);
+            QVERIFY(!references.last().toMap().value("enabled").toBool());
             QCOMPARE(time->property("selectedKeys").toStringList(),QStringList());
             QVERIFY(xy->property("xKey").toString().isEmpty());
             QVERIFY(xy->property("yKey").toString().isEmpty());
@@ -630,6 +1062,8 @@ private slots:
             QCOMPARE(visualItem(quick,"timedSendInterval")->property("text").toString(),QString("250"));
             QCOMPARE(visualItem(quick,"parameterValue_0")->property("text").toString(),QString("1.25"));
             QCOMPARE(visualItem(quick,"parameterValue_0")->property("stepText").toString(),QString("0.05"));
+            QCOMPARE(visualItem(quick,"parameterValue_0")->property("minimumText").toString(),QString("1"));
+            QCOMPARE(visualItem(quick,"parameterValue_0")->property("maximumText").toString(),QString("2"));
             QCOMPARE(visualItem(quick,"parameterName_1")->property("text").toString(),QString("ki"));
             QCOMPARE(visualItem(quick,"parameterValue_1")->property("text").toString(),QString("-2e-2"));
             QCOMPARE(visualItem(quick,"sendButton")->property("text").toString(),QStringLiteral("发送"));
@@ -727,7 +1161,18 @@ private slots:
         QTRY_VERIFY(geometry->width()>oldSize.width()+20); QTRY_VERIFY(geometry->height()>oldSize.height()+10);
         const auto restoredSize=geometry->size();
         QVERIFY(QMetaObject::invokeMethod(card,"maximizeRequested")); QTRY_VERIFY(card->property("maximized").toBool());
-        QVERIFY(QMetaObject::invokeMethod(card,"maximizeRequested")); QTRY_VERIFY(!card->property("maximized").toBool());
+        const auto maximizedPress=moveHandle->mapToScene(QPointF(24,15)).toPoint();
+        QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,maximizedPress);
+        QTest::mouseMove(window,maximizedPress+QPoint(2,1),1);
+        QVERIFY(card->property("maximized").toBool());
+        QTest::mouseMove(window,maximizedPress+QPoint(30,24),1);
+        QTRY_VERIFY(!card->property("maximized").toBool());
+        QCOMPARE(geometry->size(),restoredSize);
+        const auto restoredPosition=geometry->position();
+        QTest::mouseMove(window,maximizedPress+QPoint(50,34),1);
+        QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,maximizedPress+QPoint(50,34));
+        QTRY_VERIFY(geometry->x()>restoredPosition.x()+15);
+        QTRY_VERIFY(geometry->y()>restoredPosition.y()+5);
         QCOMPARE(geometry->size(),restoredSize);
         auto *plot=visualItem(window->contentItem(),"timePlot_1"); QVERIFY(plot);
         auto *choose=visualItem(window->contentItem(),"plotParameters_1"); QVERIFY(choose && choose->isEnabled());
@@ -736,25 +1181,34 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(plot->property("focusActive").toBool(),1800);
         QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,focusPoint);
         QVERIFY(!plot->property("focusActive").toBool());
-        QVERIFY(plot->property("referenceEnabled").toBool());
-        QCOMPARE(plot->property("referenceValue").toDouble(),0.0);
+        QVERIFY(plot->property("referenceLines").toList().first().toMap().value("enabled").toBool());
+        QCOMPARE(plot->property("referenceLines").toList().first().toMap().value("value").toDouble(),0.0);
         const auto withReference=grabItem(plot); QVERIFY(!withReference.isNull());
         QVERIFY(QMetaObject::invokeMethod(choose,"clicked"));
         auto *popup=card->findChild<QObject *>("plotParametersPopup_1"); QVERIFY(popup);
         QTRY_VERIFY(popup->property("opened").toBool());
         auto *popupContent=popup->property("contentItem").value<QQuickItem *>(); QVERIFY(popupContent);
-        auto *referenceToggle=visualItem(popupContent,"plotReferenceToggle_1"); QVERIFY(referenceToggle);
-        auto *referenceInput=visualItem(popupContent,"plotReferenceValue_1"); QVERIFY(referenceInput);
+        QVERIFY(!visualItem(popupContent,"plotReferenceValue_1"));
+        auto *referenceMenuButton=visualItem(popupContent,"plotReferencesMenu_1"); QVERIFY(referenceMenuButton);
+        QVERIFY(QMetaObject::invokeMethod(referenceMenuButton,"clicked"));
+        auto *referenceMenu=card->property("referenceSettingsPopup").value<QObject *>(); QVERIFY(referenceMenu);
+        QTRY_VERIFY(referenceMenu->property("opened").toBool());
+        auto *referenceContent=referenceMenu->property("contentItem").value<QQuickItem *>(); QVERIFY(referenceContent);
+        auto *referenceToggle=visualItem(referenceContent,"plotReferenceToggle_1"); QVERIFY(referenceToggle);
+        auto *referenceInput=visualItem(referenceContent,"plotReferenceValue_1"); QVERIFY(referenceInput);
         const auto clickControl=[](QQuickItem *item) {
             const auto center=item->mapToScene(QPointF(item->width()/2,item->height()/2)).toPoint();
             QTest::mouseClick(item->window(),Qt::LeftButton,Qt::NoModifier,center);
         };
         clickControl(referenceToggle);
-        QTRY_VERIFY(!plot->property("referenceEnabled").toBool());
+        QTRY_VERIFY(!plot->property("referenceLines").toList().first().toMap().value("enabled").toBool());
+        referenceInput=visualItem(referenceContent,"plotReferenceValue_1"); QVERIFY(referenceInput);
         QVERIFY(!referenceInput->isEnabled());
         const auto withoutReference=grabItem(plot); QVERIFY(!withoutReference.isNull());
         QVERIFY(withReference!=withoutReference);
+        referenceToggle=visualItem(referenceContent,"plotReferenceToggle_1"); QVERIFY(referenceToggle);
         clickControl(referenceToggle);
+        referenceInput=visualItem(referenceContent,"plotReferenceValue_1"); QVERIFY(referenceInput);
         QTRY_VERIFY(referenceInput->isEnabled());
         window->requestActivate();
         QTRY_VERIFY(window->isActive());
@@ -762,12 +1216,50 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(referenceInput->hasActiveFocus(),1500);
         QVERIFY(referenceInput->setProperty("text","-2.5"));
         QTest::keyClick(referenceInput->window(),Qt::Key_Return);
-        QTRY_COMPARE(plot->property("referenceValue").toDouble(),-2.5);
-        QVERIFY(plot->property("referenceEnabled").toBool());
-        QVERIFY(QMetaObject::invokeMethod(popup,"close"));
+        QTRY_COMPARE(plot->property("referenceLines").toList().first().toMap().value("value").toDouble(),-2.5);
+        auto *addReference=visualItem(referenceContent,"addPlotReference_1"); QVERIFY(addReference);
+        const auto singleReference=grabItem(plot); QVERIFY(!singleReference.isNull());
+        QVERIFY(QMetaObject::invokeMethod(addReference,"clicked"));
+        QTRY_COMPARE(plot->property("referenceLines").toList().size(),2);
+        auto *extraValue=visualItem(referenceContent,"plotReferenceValue_1_extra_0"); QVERIFY(extraValue);
+        extraValue->setProperty("text","5");
+        QVERIFY(QMetaObject::invokeMethod(extraValue,"editingFinished"));
+        QTRY_COMPARE(plot->property("referenceLines").toList().at(1).toMap().value("value").toDouble(),5.);
+        const auto multipleReferences=grabItem(plot); QVERIFY(!multipleReferences.isNull());
+        QVERIFY(singleReference!=multipleReferences);
+        QVERIFY(QMetaObject::invokeMethod(addReference,"clicked"));
+        QTRY_COMPARE(plot->property("referenceLines").toList().size(),3);
+        auto *extraToggle=visualItem(referenceContent,"plotReferenceToggle_1_extra_1"); QVERIFY(extraToggle);
+        extraToggle->setProperty("checked",false);
+        QVERIFY(QMetaObject::invokeMethod(extraToggle,"toggled"));
+        QTRY_VERIFY(!plot->property("referenceLines").toList().last().toMap().value("enabled").toBool());
+        auto *removeReference=visualItem(referenceContent,"removePlotReference_1_1"); QVERIFY(removeReference);
+        QVERIFY(removeReference->property("text").toString().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(removeReference,"clicked"));
+        QTRY_COMPARE(plot->property("referenceLines").toList().size(),2);
+        QVERIFY(!plot->property("referenceLines").toList().last().toMap().value("enabled").toBool());
+        removeReference=visualItem(referenceContent,"removePlotReference_1_1"); QVERIFY(removeReference);
+        QVERIFY(QMetaObject::invokeMethod(removeReference,"clicked"));
+        QTRY_COMPARE(plot->property("referenceLines").toList().size(),1);
+        // The initial zero line is a regular deletable entry too.
+        removeReference=visualItem(referenceContent,"removePlotReference_1_0"); QVERIFY(removeReference);
+        QVERIFY(QMetaObject::invokeMethod(removeReference,"clicked"));
+        QTRY_VERIFY(plot->property("referenceLines").toList().isEmpty());
+        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,QPoint(8,window->height()-12));
         QTRY_VERIFY(!popup->property("visible").toBool());
+        QTRY_VERIFY(!referenceMenu->property("visible").toBool());
+        // A click in the plot must dismiss the whole menu chain as well.
+        QVERIFY(QMetaObject::invokeMethod(choose,"clicked"));
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(referenceMenuButton,"clicked"));
+        QTRY_VERIFY(referenceMenu->property("opened").toBool());
+        const auto blankInPlot=plot->mapToScene(QPointF(80,plot->height()-18)).toPoint();
+        QTest::mouseClick(plot->window(),Qt::LeftButton,Qt::NoModifier,blankInPlot);
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QTRY_VERIFY(!referenceMenu->property("visible").toBool());
 
         QVERIFY(protocol.selectProtocol("keyvalue"));
+        QVERIFY(protocol.setDictionaryFieldAllowlist("awa,aaa,current").isEmpty());
         protocol.feedBytes("awa:2.0, aaa:3\n"); QTRY_COMPARE(series.channels().size(),2);
         QVERIFY(QMetaObject::invokeMethod(choose,"clicked"));
         QTRY_VERIFY(popup->property("opened").toBool());
@@ -790,18 +1282,25 @@ private slots:
         QTRY_COMPARE(protocol.latestFields().size(),3);
         QCOMPARE(plot->property("channels").toStringList(),selected);
         QCOMPARE(series.points(selected.at(0),-1,series.latestTime()).size(),beforeSparse);
-        // Wheel routing follows the hovered plot/axis; manual view survives new samples.
-        auto wheelAt=[&](QPointF position) {
+        // Wheel routing follows the hovered plot/axis and keeps live time at the right edge.
+        auto wheelAt=[&](QPointF position, int delta=120) {
             const auto scene=plot->mapToScene(position), global=plot->mapToGlobal(position);
-            QWheelEvent event(scene,global,QPoint(),QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+            QWheelEvent event(scene,global,QPoint(),QPoint(0,delta),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
             QCoreApplication::sendEvent(plot->window(),&event);
         };
         wheelAt({plot->width()/2,plot->height()/2});
-        QVERIFY(plot->property("timeSpan").toDouble()<10); QVERIFY(!plot->property("following").toBool()); QVERIFY(!plot->property("autoRange").toBool());
-        protocol.feedBytes("awa:4, aaa:2\n"); QTest::qWait(60); QVERIFY(!plot->property("following").toBool());
+        QVERIFY(plot->property("timeSpan").toDouble()<10); QVERIFY(plot->property("following").toBool()); QVERIFY(!plot->property("autoRange").toBool());
+        protocol.feedBytes("awa:4, aaa:2\n"); QTest::qWait(60); QVERIFY(plot->property("following").toBool());
         QVERIFY(QMetaObject::invokeMethod(plot,"resetView"));
-        wheelAt({plot->width()/2,plot->height()-5});
-        QVERIFY(plot->property("timeSpan").toDouble()<10); QVERIFY(plot->property("autoRange").toBool());
+        const QPointF timeAxis(plot->width()/2,plot->height()-5);
+        wheelAt(timeAxis);
+        const auto zoomedSpan=plot->property("timeSpan").toDouble();
+        QVERIFY(zoomedSpan<10);
+        QVERIFY(plot->property("following").toBool());
+        QVERIFY(plot->property("autoRange").toBool());
+        wheelAt(timeAxis,-120);
+        QVERIFY(plot->property("timeSpan").toDouble()>zoomedSpan);
+        QVERIFY(plot->property("following").toBool());
         QVERIFY(QMetaObject::invokeMethod(plot,"resetView"));
         wheelAt({10,plot->height()/2});
         QCOMPARE(plot->property("timeSpan").toDouble(),10.); QVERIFY(plot->property("following").toBool()); QVERIFY(!plot->property("autoRange").toBool());
@@ -813,12 +1312,44 @@ private slots:
             QTest::mouseMove(window,end,1);
             QTest::mouseRelease(window,button,Qt::NoModifier,end);
         };
+        const auto plotCenter=plot->mapToScene({plot->width()/2,plot->height()/2}).toPoint();
+        QVERIFY(plot->setProperty("focusEnabled",false));
+        QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,plotCenter);
+        QTest::mouseMove(window,plotCenter+QPoint(1,0));
+        QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,plotCenter+QPoint(1,0));
+        QVERIFY(plot->property("following").toBool());
+        QVERIFY(plot->property("autoRange").toBool());
+        QVERIFY(plot->setProperty("focusEnabled",true));
+
+        QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,plotCenter);
+        QTest::mouseMove(window,plotCenter+QPoint(0,30));
+        QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,plotCenter+QPoint(0,30));
+        QVERIFY(plot->property("following").toBool());
+        QVERIFY(!plot->property("autoRange").toBool());
+        QVERIFY(QMetaObject::invokeMethod(plot,"resetView"));
+
         const auto span=plot->property("timeSpan").toDouble();
         dragPlot({plot->width()/2,plot->height()/2});
         QCOMPARE(plot->property("timeSpan").toDouble(),span);
         QVERIFY(!plot->property("following").toBool());
         QVERIFY(!plot->property("autoRange").toBool());
         QVERIFY(!plot->property("focusActive").toBool());
+
+        wheelAt(timeAxis);
+        const auto historySpan=plot->property("timeSpan").toDouble();
+        QVERIFY(historySpan<span);
+        QVERIFY(!plot->property("following").toBool());
+
+        const auto backToLatest=plotCenter-QPoint(80,0);
+        QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,plotCenter);
+        QTest::mouseMove(window,backToLatest);
+        QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,backToLatest);
+        QVERIFY(plot->property("following").toBool());
+        QCOMPARE(plot->property("timeSpan").toDouble(),historySpan);
+        protocol.feedBytes("awa:5, aaa:3\n");
+        QTest::qWait(60);
+        QVERIFY(plot->property("following").toBool());
+
         QVERIFY(QMetaObject::invokeMethod(plot,"resetView"));
         dragPlot({plot->width()/2,plot->height()-12});
         QVERIFY(!plot->property("following").toBool());
@@ -835,6 +1366,14 @@ private slots:
         auto *componentDock=window->findChild<QQuickItem *>("componentsDock"); QVERIFY(componentDock); QVERIFY(QMetaObject::invokeMethod(componentDock,"undock"));
         auto *floating=window->findChild<QQuickWindow *>("componentsFloatingWindow"); QVERIFY(floating); QTRY_COMPARE(workspace->window(),floating);
         QVERIFY(QTest::qWaitForWindowExposed(floating));
+        QVERIFY(QMetaObject::invokeMethod(choose,"clicked"));
+        QTRY_VERIFY(popup->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(referenceMenuButton,"clicked"));
+        QTRY_VERIFY(referenceMenu->property("opened").toBool());
+        QTest::mouseClick(floating,Qt::LeftButton,Qt::NoModifier,
+            plot->mapToScene(QPointF(80,plot->height()-18)).toPoint());
+        QTRY_VERIFY(!popup->property("visible").toBool());
+        QTRY_VERIFY(!referenceMenu->property("visible").toBool());
         auto *receiver=window->findChild<QQuickItem *>("receiveWorkspace"); QVERIFY(receiver); QCOMPARE(receiver->window(),window);
         const auto targetGlobal=workspace->mapToGlobal(QPointF(workspace->width()/2,workspace->height()/2)).toPoint();
         QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,tile->mapToScene(QPointF(70,40)).toPoint());
@@ -853,6 +1392,65 @@ private slots:
         QCOMPARE(workspace->property("widgetCount").toInt(),2); QCOMPARE(series.channels().size(),3);
         QVERIFY(protocol.selectProtocol("none")); QVERIFY(series.channels().isEmpty()); QTRY_VERIFY(plot->property("channels").toStringList().isEmpty()); QVERIFY(choose->isEnabled());
         window->close();
+    }
+    void timeRangeExport() {
+        struct Plot : TimeSeriesPlot {
+            using TimeSeriesPlot::mousePressEvent;
+            using TimeSeriesPlot::mouseReleaseEvent;
+        } plot;
+        NumericStream stream;
+        DecodedFrame frame; frame.sparseFields=true;
+        frame.fields={{"speed","float64",10.,8,1},{"temp","float64",25.,8,1}};
+        stream.appendFrame(frame);
+        frame.fields={{"speed","float64",11.,8,1}};
+        stream.appendFrame(frame);
+        plot.setWidth(500); plot.setHeight(300); plot.setStream(&stream);
+        plot.setChannels({"5:speed:-1","4:temp:-1"});
+        plot.setSelecting(true);
+        QMouseEvent press(QEvent::MouseButtonPress,QPointF(62,80),QPointF(62,80),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease,QPointF(486,80),QPointF(486,80),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        plot.mousePressEvent(&press); plot.mouseReleaseEvent(&release);
+        QVERIFY(plot.hasSelection());
+        frame.fields={{"speed","float64",999.,8,1}};
+        stream.appendFrame(frame); // Selection exports its frozen snapshot.
+        QTemporaryDir dir;
+        const auto path=dir.filePath("range.csv");
+        QVERIFY(plot.exportSelection(QUrl::fromLocalFile(path)).isEmpty());
+        QFile file(path); QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto csv=file.readAll();
+        QVERIFY(csv.startsWith(QByteArray::fromHex("efbbbf")));
+        QVERIFY(csv.contains("data.speed"));
+        QVERIFY(csv.contains(",10,25\r\n"));
+        QVERIFY(csv.contains(",11,\r\n"));
+        QVERIFY(!csv.contains("999"));
+        plot.setSelecting(false);
+        QVERIFY(!plot.following());
+        stream.appendFrame(frame);
+        QVERIFY(!plot.following());
+        plot.resetView(); QVERIFY(!plot.selecting()); QVERIFY(plot.following());
+    }
+    void timeRangeDialogReopens() {
+        NumericStream stream;
+        QQmlEngine engine;
+        QQmlComponent component(&engine,QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/components/TimePlotCard.qml")));
+        QQuickWindow window;
+        QScopedPointer<QObject> object(component.createWithInitialProperties({
+            {"series",QVariant::fromValue(&stream)},{"instanceId",1}}));
+        QVERIFY2(object,qPrintable(component.errorString()));
+        auto *card=qobject_cast<QQuickItem *>(object.data()); QVERIFY(card);
+        card->setParentItem(window.contentItem()); card->setSize(QSizeF(600,500));
+        window.resize(600,500); window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QTemporaryDir directory;
+        for(int i=0;i<3;++i) {
+            QVERIFY(QMetaObject::invokeMethod(card,"openExportDialog"));
+            auto *dialog=object->findChild<QObject *>("exportTimeRangeDialog_1"); QVERIFY(dialog);
+            QTRY_VERIFY(dialog->property("visible").toBool());
+            dialog->setProperty("selectedFile",QUrl::fromLocalFile(directory.filePath(QString::number(i)+".csv")));
+            QVERIFY(QMetaObject::invokeMethod(dialog,"accept"));
+            QTRY_VERIFY(!card->property("activeExportDialog").value<QObject *>());
+            QTRY_VERIFY(!card->property("exportBusy").toBool());
+        }
     }
     void adaptivePlotGrid() {
         TimeSeriesPlot time;
@@ -985,6 +1583,14 @@ private slots:
         QTRY_VERIFY(!plot->property("yReferenceEnabled").toBool());
         QVERIFY(protocol.selectProtocol("csv"));
         protocol.feedBytes("1,10\n2,20\n3,10\n");
+        auto *xSelector=visualItem(content,"xyAxis_1_x"); QVERIFY(xSelector);
+        auto *ySelector=visualItem(content,"xyAxis_1_y"); QVERIFY(ySelector);
+        QTRY_VERIFY(xSelector->isEnabled() && ySelector->isEnabled());
+        const auto placeholder=QStringLiteral("选择字段");
+        QCOMPARE(xSelector->property("displayText").toString(),placeholder);
+        QCOMPARE(ySelector->property("displayText").toString(),placeholder);
+        QVERIFY(plot->property("xChannel").toString().isEmpty());
+        QVERIFY(plot->property("yChannel").toString().isEmpty());
         auto chooseField=[&](const QString &axis,int index) {
             auto *selector=visualItem(content,"xyAxis_1_"+axis); QVERIFY(selector);
             QTRY_VERIFY(selector->isEnabled());
@@ -999,6 +1605,8 @@ private slots:
         };
         chooseField("x",0);
         QTRY_COMPARE_WITH_TIMEOUT(plot->property("xChannel").toString(),QStringLiteral("3:CH1:-1"),1500);
+        QCOMPARE(xSelector->property("displayText").toString(),QString("CH1"));
+        QCOMPARE(ySelector->property("displayText").toString(),placeholder);
         chooseField("y",1);
         QTRY_COMPARE_WITH_TIMEOUT(plot->property("yChannel").toString(),QStringLiteral("3:CH2:-1"),1500);
         QTRY_COMPARE(plot->property("pointCount").toInt(),3);
@@ -1298,13 +1906,19 @@ private slots:
             QVERIFY(QMetaObject::invokeMethod(split->parentItem(),"restoreLayout",Q_ARG(QVariant,QVariant(state))));
             QTRY_VERIFY(component->property("floating").toBool());
             QVERIFY(window->setProperty("leftPage",1));
+            auto &protocol=services.protocolSession();
+            QVERIFY(protocol.applyBinaryConfiguration(BinaryConfig::preset("robot_tennis")));
+            QVERIFY(protocol.selectProtocol("binary"));
+            QVERIFY(protocol.selectBinaryChannel("0x102"));
             QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",
                 Q_ARG(QVariant,QVariant("time-plot")),Q_ARG(QVariant,QPointF(40,80))));
             QVERIFY(window->close());
-            const auto saved=services.settings().loadDockLayout();
+            auto saved=services.settings().loadDockLayout();
             QCOMPARE(saved.value("ratio").toDouble(),0.42);
-            QCOMPARE(saved.value("leftPage").toInt(),1);
+            QVERIFY(!saved.contains("leftPage"));
             QVERIFY(saved.value("floating").toMap().contains("components"));
+            saved["leftPage"]=1; // Layout saved by earlier releases.
+            services.settings().saveDockLayout(saved);
         }
         {
             ApplicationServices services;
@@ -1319,12 +1933,21 @@ private slots:
             auto *workspace=window->findChild<QQuickItem *>("componentWorkspace"); QVERIFY(workspace);
             auto *split=window->findChild<QQuickItem *>("dockSplit"); QVERIFY(split);
             QVERIFY(QTest::qWaitForWindowExposed(window));
-            QCOMPARE(window->property("leftPage").toInt(),1);
+            QCOMPARE(window->property("leftPage").toInt(),0);
             QCOMPARE(serial->property("sidebarEdge").toString(),QString("right"));
             QVERIFY(serial->property("sidebarCollapsed").toBool());
             QVERIFY(component->property("floating").toBool());
             QCOMPARE(floating->size(),QSize(430,330));
             QCOMPARE(workspace->property("widgetCount").toInt(),1);
+            QCOMPARE(services.protocolSession().selectedProtocolId(),QString("binary"));
+            QCOMPARE(services.protocolSession().selectedBinaryChannelId(),QString("0x102"));
+            auto *rawPage=window->findChild<QQuickItem *>("rawReceivePage"); QVERIFY(rawPage);
+            auto *protocolTab=window->findChild<QQuickItem *>("protocolTab"); QVERIFY(protocolTab);
+            auto *command=window->findChild<QQuickItem *>("receivedCommandSelector"); QVERIFY(command);
+            QVERIFY(rawPage->isVisible());
+            QVERIFY(QMetaObject::invokeMethod(protocolTab,"clicked"));
+            QTRY_VERIFY(command->isVisible());
+            QCOMPARE(command->property("text").toString(),QStringLiteral("IMU 原始数据"));
 
             QVERIFY(QMetaObject::invokeMethod(component,"dock",Q_ARG(QVariant,QVariant()),
                 Q_ARG(QVariant,QVariant()),Q_ARG(QVariant,QVariant())));
@@ -1513,8 +2136,8 @@ private slots:
         QVERIFY(qAbs(command->y()-selector->y())<2);
         QCOMPARE(selector->property("text").toString(),QStringLiteral("测试模板"));
         QVERIFY(command->width()<=selector->width());
-        QVERIFY(command->x()>=selector->x()+selector->width());
-        QVERIFY(edit->x()>=command->x()+command->width());
+        QTRY_VERIFY(command->x()>=selector->x()+selector->width());
+        QTRY_VERIFY(edit->x()>=command->x()+command->width());
         QCOMPARE(command->property("text").toString(),QStringLiteral("四轮轮速"));
         QTest::mouseClick(floating,Qt::LeftButton,Qt::NoModifier,center(command));
         QQuickItem *imu=nullptr;
@@ -1613,6 +2236,7 @@ private slots:
         auto *area=window->findChild<QQuickItem *>("dockWorkspace"); auto *receiveView=window->findChild<QQuickItem *>("receiveWorkspace"); QVERIFY(area && receiveView);
         auto *baud=window->findChild<QQuickItem *>("baudCombo"); QVERIFY(baud);
         QVERIFY(services.serialConnection().openPort(p.path)); QVERIFY(services.protocolSession().selectProtocol("keyvalue"));
+        QVERIFY(services.protocolSession().setDictionaryFieldAllowlist("awa,aaa").isEmpty());
         QVERIFY(p.send("awa:2.0, aaa:3\n")); QTRY_COMPARE(services.protocolSession().frameCount(),1ULL);
         QVERIFY(!window->findChild<QQuickItem *>("receiveFloatButton"));
         auto *handle=window->findChild<QQuickItem *>("receiveDragHandle"); QVERIFY(handle);
@@ -1726,7 +2350,14 @@ private slots:
         QTRY_VERIFY((option=visualItem(window->contentItem(),"protocolOption_keyvalue")) && option->isVisible());
         QVERIFY(QMetaObject::invokeMethod(option,"clicked"));
         QCOMPARE(protocol.selectedProtocolId(),QString("keyvalue")); QVERIFY(services.serialConnection().openPort(p.path));
+        auto *errorBanner=window->findChild<QQuickItem *>("protocolErrorBanner"); QVERIFY(errorBanner);
+        QVERIFY(protocol.setDictionaryFieldAllowlist("awa,aaa").isEmpty());
+        QVERIFY(p.send("bad format\n")); QTRY_COMPARE(protocol.invalidFrames(),1ULL);
+        QTRY_VERIFY(errorBanner->isVisible());
         QVERIFY(p.send("awa:2.0,    aaa:3\n")); QTRY_COMPARE(protocol.latestFields().size(),2);
+        QTRY_VERIFY(!errorBanner->isVisible());
+        QVERIFY(p.send("bad format again\n")); QTRY_COMPARE(protocol.invalidFrames(),2ULL);
+        QVERIFY(!errorBanner->isVisible());
         QCOMPARE(protocol.latestFields()[0].toMap()["name"].toString(),QString("awa"));
         QCOMPARE(protocol.latestFields()[1].toMap()["value"].toDouble(),3.0);
         window->requestActivate();
@@ -1744,15 +2375,36 @@ private slots:
         QTRY_COMPARE(protocol.latestFields()[0].toMap()["value"].toDouble(),2.5);
         QCOMPARE(value->property("selectedText").toString(),QString("2"));
         QGuiApplication::clipboard()->clear();
-        QContextMenuEvent contextMenu(QContextMenuEvent::Mouse,to,window->mapToGlobal(to));
-        QCoreApplication::sendEvent(window,&contextMenu);
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,to);
         QQuickItem *copy=nullptr;
         QTRY_VERIFY((copy=visualItem(window->contentItem(),"copyReceiveText")) && copy->isVisible());
         QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,
                           copy->mapToScene(QPointF(copy->width()/2,copy->height()/2)).toPoint());
         QTRY_COMPARE(QGuiApplication::clipboard()->text(),QString("2"));
-        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,to);
+        QCOMPARE(value->property("selectedText").toString(),QString("2"));
+        auto *results=window->findChild<QQuickItem *>("protocolResults"); QVERIFY(results);
+        const auto blank=results->mapToScene(QPointF(8,results->height()-8)).toPoint();
+        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,blank);
+        QTRY_VERIFY(value->property("selectedText").toString().isEmpty());
         QTRY_COMPARE(value->property("text").toString(),QString("2.5"));
+        auto *name=visualItem(window->contentItem(),"decodedFieldName"); QVERIFY(name);
+        QCOMPARE(name->property("text").toString(),QString("awa"));
+        const auto nameStart=name->mapToScene(QPointF(0,name->height()/2)).toPoint();
+        const auto nameEnd=name->mapToScene(QPointF(name->width(),name->height()/2)).toPoint();
+        QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,nameStart);
+        QTest::mouseMove(window,nameEnd,1);
+        QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,nameEnd);
+        QCOMPARE(name->property("selectedText").toString(),QString("awa"));
+        QTest::keyClick(window,Qt::Key_C,Qt::ControlModifier);
+        QTRY_COMPARE(QGuiApplication::clipboard()->text(),QString("awa"));
+        QGuiApplication::clipboard()->clear();
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,nameEnd-QPoint(1,0));
+        QTRY_VERIFY((copy=visualItem(window->contentItem(),"copyReceiveText")) && copy->isVisible());
+        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,
+            copy->mapToScene(copy->boundingRect().center()).toPoint());
+        QTRY_COMPARE(QGuiApplication::clipboard()->text(),QString("awa"));
+        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,blank);
+        QTRY_VERIFY(name->property("selectedText").toString().isEmpty());
         const auto snapshot=qEnvironmentVariable("UART_KEYVALUE_SNAPSHOT");
         if(!snapshot.isEmpty()) { QTest::qWait(80); QVERIFY(window->grabWindow().save(snapshot)); }
         protocol.setDisplayPaused(true); QVERIFY(p.send("awa:4.5, aaa:6\n")); QTRY_COMPARE(protocol.frameCount(),3ULL);
@@ -2077,7 +2729,7 @@ private slots:
         QVERIFY(!protocol.selectProtocol("unknown")); QCOMPARE(resets.size(),0);
         QVERIFY(!connection.openPort("/invalid/protocol-test")); QCOMPARE(resets.size(),0);
         QVERIFY(connection.openPort(p.path)); QCOMPARE(resets.size(),1);
-        QVERIFY(p.send("first\n")); QTRY_COMPARE(output->property("text").toString(),QString("[RX] first\n"));
+        QVERIFY(p.send("first\n")); QTRY_COMPARE(output->property("text").toString(),QString("first\n"));
         receive.setHexMode(true);
         window->setProperty("autoScroll",false);
 
@@ -2101,7 +2753,7 @@ private slots:
         QTRY_COMPARE(services.numericStream().channels().size(),2);
         const auto hexPayload = [&] {
             auto log = output->property("text").toString();
-            log.replace("[RX] ","").replace('\n',' ');
+            log.replace('\n',' ');
             return log;
         };
         QTRY_COMPARE(hexPayload(),QString("66 69 72 73 74 0A 31 2C 32 0A 33 2C 34 0A"));
@@ -2119,7 +2771,7 @@ private slots:
         QVERIFY(p.send("5,6\n")); QTRY_COMPARE(receive.receivedBytes(),18ULL);
         QTRY_COMPARE(protocol.frameCount(),3ULL); QCOMPARE(output->property("text").toString(),frozen);
         receive.setDisplayPaused(false);
-        QTRY_COMPARE(output->property("text").toString(),QString("[RX] first\n[RX] 1,2\n[RX] 3,4\n[RX] 5,6\n"));
+        QTRY_COMPARE(output->property("text").toString(),QString("first\n1,2\n3,4\n5,6\n"));
         receive.clear(); QCOMPARE(resets.size(),3); QCOMPARE(receive.receivedBytes(),0ULL);
         QCOMPARE(protocol.selectedProtocolId(),QString("csv"));
         QVERIFY(receive.displayText().isEmpty());
@@ -2150,24 +2802,14 @@ private slots:
         engine.load(QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/Main.qml")));
         QVERIFY(!engine.rootObjects().isEmpty());
         auto *window=qobject_cast<QQuickWindow *>(engine.rootObjects().first()); QVERIFY(window);
-        auto *button=window->findChild<QQuickItem *>("recordingButton"); QVERIFY(button);
-        auto *folder=window->findChild<QObject *>("recordingDirectoryPicker"); QVERIFY(folder);
-        auto *status=window->findChild<QQuickItem *>("recordingStatus"); QVERIFY(status);
+        QVERIFY(!window->findChild<QQuickItem *>("recordingButton"));
         auto *rawTab=window->findChild<QQuickItem *>("rawDataTab"); QVERIFY(rawTab);
         auto *protocolTab=window->findChild<QQuickItem *>("protocolTab"); QVERIFY(protocolTab);
-
-        QVERIFY(!button->isEnabled());
         QVERIFY(connection.openPort(peer.path));
-        QVERIFY(!button->isEnabled());
         QVERIFY(protocol.selectProtocol("keyvalue"));
-        QTRY_VERIFY(button->isEnabled());
-        QVERIFY(folder->setProperty("currentFolder",parent));
-        QVERIFY(QMetaObject::invokeMethod(button,"clicked"));
-        QTRY_VERIFY(folder->property("visible").toBool());
-        QVERIFY(folder->setProperty("selectedFolder",parent));
-        QVERIFY(QMetaObject::invokeMethod(folder,"accept"));
+        QVERIFY(protocol.setDictionaryFieldAllowlist("temperature,speed,current").isEmpty());
+        QVERIFY(recorder.start(parent));
         QVERIFY2(recorder.recording(),qPrintable(recorder.status()));
-        QCOMPARE(button->property("text").toString(),QStringLiteral("停止录制"));
         const auto dictionaryDir=recorder.directory();
         auto csv=[](const QString &directory,const QString &suffix={}) {
             const QDir path(directory);
@@ -2192,7 +2834,7 @@ private slots:
         QVERIFY(peer.send("999\n"));
         QTRY_VERIFY(!recorder.stopping());
         QCOMPARE(recorder.writtenFrames(),4ULL);
-        QVERIFY(status->property("text").toString().contains(QStringLiteral("数据协议已切换")));
+        QVERIFY(recorder.status().contains(QStringLiteral("数据协议已切换")));
         const auto first=csv(dictionaryDir);
         const auto second=csv(dictionaryDir,"_002");
         QVERIFY(first.startsWith("\xef\xbb\xbftimestamp_utc,elapsed_us,frame,data.temperature,data.speed\r\n"));
@@ -2210,7 +2852,7 @@ private slots:
         QVERIFY(peer.send("10,20\n11,21\n"));
         QTRY_COMPARE(recorder.writtenFrames(),2ULL);
         const auto textDir=recorder.directory();
-        QVERIFY(QMetaObject::invokeMethod(button,"clicked"));
+        recorder.stop();
         QTRY_VERIFY(!recorder.stopping());
         QVERIFY(csv(textDir).endsWith(",2,11,21\r\n"));
 
@@ -2248,7 +2890,6 @@ private slots:
         QVERIFY(!recorder.recording());
         QTRY_VERIFY(!recorder.stopping());
         QVERIFY(recorder.status().contains(QStringLiteral("串口已断开")));
-        QVERIFY(!button->isEnabled());
         window->close();
 #endif
     }
@@ -2285,6 +2926,47 @@ private slots:
         const auto contents=drained.readAll();
         QCOMPARE(contents.count('\n'),101);
         QVERIFY(contents.endsWith(",100,18446744073709551615\r\n"));
+    }
+    void rawCopyDuringReception() {
+#ifndef Q_OS_UNIX
+        QSKIP("Requires a pseudo-terminal");
+#else
+        Pty p; QVERIFY(!p.path.isEmpty());
+        ApplicationServices services;
+        auto &c=services.receiveSession();
+        c.setShowTimestamps(false);
+        QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("appSettings",&services.settings());
+        engine.rootContext()->setContextProperty("serialConnection",&services.serialConnection());
+        engine.rootContext()->setContextProperty("receiveSession",&c);
+        engine.rootContext()->setContextProperty("protocolSession",&services.protocolSession());
+        engine.load(QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window=qobject_cast<QQuickWindow *>(engine.rootObjects().first()); QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *output=window->findChild<QQuickItem *>("receiveText"); QVERIFY(output);
+        QVERIFY(services.serialConnection().openPort(p.path));
+        QVERIFY(p.send("test selection\n"));
+        QTRY_COMPARE(output->property("text").toString(),QString("test selection\n"));
+        const auto oldLog=output->property("text").toString();
+        QVERIFY(QMetaObject::invokeMethod(output,"select",Q_ARG(int,0),Q_ARG(int,14)));
+        const auto selected=output->property("selectedText").toString();
+        QVERIFY(!selected.isEmpty());
+        const auto copyPoint=output->mapToScene(QPointF(28,22)).toPoint();
+        QTest::mouseClick(window,Qt::RightButton,Qt::NoModifier,copyPoint);
+        QQuickItem *copy=nullptr;
+        QTRY_VERIFY((copy=visualItem(window->contentItem(),"copyReceiveText")) && copy->isVisible());
+        c.setShowTimestamps(true);
+        QVERIFY(p.send("while menu open\n"));
+        QTRY_VERIFY(c.displayText().endsWith("while menu open\n"));
+        QCOMPARE(output->property("text").toString(),oldLog);
+        QGuiApplication::clipboard()->clear();
+        QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,
+                          copy->mapToScene(QPointF(copy->width()/2,copy->height()/2)).toPoint());
+        QTRY_COMPARE(QGuiApplication::clipboard()->text(),selected);
+        QTRY_VERIFY(!output->property("copyMenuOpen").toBool());
+        QTRY_COMPARE(output->property("text").toString(),c.displayText());
+#endif
     }
     void qmlReception() {
 #ifndef Q_OS_UNIX
@@ -2340,26 +3022,26 @@ private slots:
         QVERIFY(p.send("hello\n"));
         auto *timestamp=window->findChild<QQuickItem *>("receiveTimestampToggle"); QVERIFY(timestamp);
         QVERIFY(timestamp->property("checked").toBool());
-        const QRegularExpression timedLine(QStringLiteral(R"(^\[RX\] \[\d{2}:\d{2}:\d{2}\.\d{6}\] hello\n$)"));
+        const QRegularExpression timedLine(QStringLiteral(R"(^\[\d{2}:\d{2}:\d{2}\.\d{6}\] hello\n$)"));
         QTRY_VERIFY(timedLine.match(output->property("text").toString()).hasMatch());
         const auto shown=output->property("text").toString();
         window->requestActivate();
         QTRY_VERIFY(window->isActive());
         const auto togglePoint=timestamp->mapToScene(QPointF(timestamp->width()/2,timestamp->height()/2)).toPoint();
         QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,togglePoint);
-        QTRY_COMPARE(output->property("text").toString(),QString("[RX] hello\n"));
+        QTRY_COMPARE(output->property("text").toString(),QString("hello\n"));
         QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,togglePoint);
         QTRY_COMPARE(output->property("text").toString(),shown);
         QTest::mouseClick(window,Qt::LeftButton,Qt::NoModifier,togglePoint);
-        QTRY_COMPARE(output->property("text").toString(),QString("[RX] hello\n"));
+        QTRY_COMPARE(output->property("text").toString(),QString("hello\n"));
         auto *logDocument=output->property("textDocument").value<QQuickTextDocument *>();
         QVERIFY(logDocument); QVERIFY(!logDocument->textDocument()->isUndoRedoEnabled()); QCOMPARE(logDocument->textDocument()->availableUndoSteps(),0);
         auto *baud=window->findChild<QQuickItem *>("baudCombo"); QVERIFY(baud); QVERIFY(!baud->isEnabled());
         window->requestActivate();
         QTRY_VERIFY(window->isActive());
         const QFontMetricsF metrics(output->property("font").value<QFont>());
-        const auto start=output->mapToScene(QPointF(14+metrics.horizontalAdvance("[RX] "),22)).toPoint();
-        const auto end=output->mapToScene(QPointF(14+metrics.horizontalAdvance("[RX] hello"),22)).toPoint();
+        const auto start=output->mapToScene(QPointF(14,22)).toPoint();
+        const auto end=output->mapToScene(QPointF(14+metrics.horizontalAdvance("hello"),22)).toPoint();
         QTest::mousePress(window,Qt::LeftButton,Qt::NoModifier,start);
         QTest::mouseMove(window,end,1);
         QTest::mouseRelease(window,Qt::LeftButton,Qt::NoModifier,end);
@@ -2368,9 +3050,9 @@ private slots:
         QTest::keyClick(window,Qt::Key_C,Qt::ControlModifier);
         QCOMPARE(QGuiApplication::clipboard()->text(),QString("hello"));
         c.setDisplayPaused(true); QVERIFY(p.send("paused\n")); QTRY_COMPARE(c.receivedBytes(),13ULL);
-        QTest::qWait(70); QCOMPARE(output->property("text").toString(),QString("[RX] hello\n"));
-        c.setDisplayPaused(false); QTRY_COMPARE(output->property("text").toString(),QString("[RX] hello\n[RX] paused\n"));
-        c.setHexMode(true); QTRY_VERIFY(output->property("text").toString().startsWith("[RX] 68 65 6C 6C 6F"));
+        QTest::qWait(70); QCOMPARE(output->property("text").toString(),QString("hello\n"));
+        c.setDisplayPaused(false); QTRY_COMPARE(output->property("text").toString(),QString("hello\npaused\n"));
+        c.setHexMode(true); QTRY_VERIFY(output->property("text").toString().startsWith("68 65 6C 6C 6F"));
         c.clear(); QTRY_COMPARE(output->property("text").toString(),QString());
         c.setHexMode(false);
         window->setProperty("autoScroll",false);
@@ -2385,6 +3067,7 @@ private slots:
         QTRY_VERIFY(output->property("text").toString().endsWith("follow\n")); QTest::qWait(70);
         const double bottom=flick->property("contentHeight").toDouble()-flick->height();
         QVERIFY(qAbs(flick->property("contentY").toDouble()-bottom)<3);
+
         window->resize(960,680); QTest::qWait(100); QVERIFY(window->width()>=960);
 #endif
     }

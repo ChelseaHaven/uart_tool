@@ -34,6 +34,8 @@ Item {
     readonly property bool dragging: tracker.dragging
     readonly property bool guidesVisible: tracker.guidesVisible
     signal dockPlacementRequested(string direction, var targetPanel, rect placement)
+    property alias headerActions: headerActionsRow.data
+    readonly property real headerActionsWidth: headerActionsRow.width>0 ? headerActionsRow.width+18 : 0
     default property alias content: contentBody.data
     visible: !floating
     objectName: panelKey+"Dock"
@@ -130,10 +132,17 @@ Item {
             id: handle; x: 1; y: 1; width: parent.width-2; height: 34
             Text {
                 x: 15; anchors.verticalCenter: parent.verticalCenter
-                width: panel.floating?parent.width-(panel.fixedSidebar?96:130):parent.width-25; elide: Text.ElideRight
+                width: Math.max(0,(panel.floating?parent.width-(panel.fixedSidebar?96:130):parent.width-25)-panel.headerActionsWidth); elide: Text.ElideRight
                 text: "⠿  "+panel.title+(panel.floating?" · UART Tool":""); color: Theme.secondary; font.pixelSize: 12; font.bold: true
             }
 
+            Row {
+                id: headerActionsRow
+                anchors.right: parent.right
+                anchors.rightMargin: panel.floating ? (panel.fixedSidebar ? 82 : 116) : 10
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: 5
+            }
             Row {
                 visible: panel.floating; anchors.right: parent.right; anchors.rightMargin: 6; height: 34
                 ToolButton {
@@ -189,13 +198,13 @@ Item {
         parent: panel.draggingFromDock?panel.ownerWindow.contentItem:panel
         x: panel.draggingFromDock?panel.capturedHeader.x:0
         y: panel.draggingFromDock?panel.capturedHeader.y:0
-        width: panel.draggingFromDock?panel.capturedHeader.width:panel.width
+        width: Math.max(0,(panel.draggingFromDock?panel.capturedHeader.width:panel.width)-panel.headerActionsWidth)
         objectName: panel.panelKey+"DragHandle"
         visible: (!panel.floating && !panel.sidebarCollapsed) || panel.draggingFromDock
     }
     property Item detachedInput: DragStrip {
         parent: floatWindow.contentItem; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-        anchors.rightMargin: panel.fixedSidebar?82:116
+        anchors.rightMargin: (panel.fixedSidebar?82:116)+panel.headerActionsWidth
         objectName: panel.panelKey+"FloatingDragHandle"
         visible: panel.floating && !panel.draggingFromDock
     }

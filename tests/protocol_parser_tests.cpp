@@ -1,4 +1,5 @@
 #include "protocols/protocolparser.h"
+#include "protocols/keyvalueparser.h"
 #include "application/protocolsession.h"
 #include "protocols/framestructure.h"
 #include <QtTest>
@@ -196,7 +197,7 @@ private slots:
         QCOMPARE(frames.size(),1); QCOMPARE(frames[0].fields.size(),1); QCOMPARE(frames[0].fields[0].value.toDouble(),1.5);
     }
     void keyValueText() {
-        auto parser=makeProtocolParser("keyvalue",BinaryConfig()); QVERIFY(parser);
+        auto parser=makeKeyValueParser({"awa","aaa",QStringLiteral("温度"),QStringLiteral("电流"),"first","second","third"}); QVERIFY(parser);
         QVector<DecodedFrame> frames; auto sink=[&](DecodedFrame f){frames.append(std::move(f));};
         parser->feed("awa:2.0,   aaa",sink); QVERIFY(frames.isEmpty());
         parser->feed(":3\n",sink); QCOMPARE(frames.size(),1); QCOMPARE(frames[0].fields.size(),2);
@@ -212,6 +213,23 @@ private slots:
         parser->feed(QByteArray(20000,'a')+"\nfirst:1,    second:2\nthird:.5\n",sink);
         QCOMPARE(frames.size(),4); QCOMPARE(frames.last().fields[0].value.toDouble(),0.5);
         QVERIFY(parser->statistics().discardedBytes>=20000);
+    }
+    void dictionaryDiscoveryNeedsRepeatedFrames() {
+        auto parser=makeKeyValueParser({});
+        QVector<DecodedFrame> frames;
+        const auto sink=[&](DecodedFrame frame) { frames.append(std::move(frame)); };
+        parser->feed("motor1:1,motor2:2\nmotor1:2,motor2:3\n",sink);
+        QVERIFY(frames.isEmpty());
+        parser->feed("motor1:3,motor2:4\n",sink);
+        QCOMPARE(frames.size(),1);
+        QCOMPARE(frames.last().fields.size(),2);
+        parser->feed("mootor1:99\nmotor1:4\n",sink);
+        QCOMPARE(frames.size(),2);
+        QCOMPARE(frames.last().fields.first().name,QString("motor1"));
+        QCOMPARE(frames.last().fields.first().value.toDouble(),4.);
+        parser->feed("current:1\ncurrent:2\ncurrent:3\n",sink);
+        QCOMPARE(frames.size(),3);
+        QCOMPARE(frames.last().fields.first().name,QString("current"));
     }
     void csvBoundaries() {
         auto parser=makeProtocolParser("csv",BinaryConfig()); QVector<DecodedFrame> frames;

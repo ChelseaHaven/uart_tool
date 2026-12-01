@@ -46,11 +46,11 @@ private slots:
         source.push(text.left(2)); QTest::qWait(70);
         QCOMPARE(session.displayText(), QString());
         source.push(text.mid(2));
-        QTRY_COMPARE(session.displayText(), QStringLiteral("[RX] 数据源无关\n"));
+        QTRY_COMPARE(session.displayText(), QStringLiteral("数据源无关\n"));
         QCOMPARE(session.receivedBytes(), qulonglong(text.size()));
         session.setDisplayPaused(true);
         source.push("next\n"); QTest::qWait(70);
-        QCOMPARE(session.displayText(), QStringLiteral("[RX] 数据源无关\n"));
+        QCOMPARE(session.displayText(), QStringLiteral("数据源无关\n"));
         session.setDisplayPaused(false);
         QVERIFY(session.displayText().endsWith("next\n"));
         source.push("last"); source.close();
@@ -61,9 +61,9 @@ private slots:
     void timestampedHistory() {
         ReceiveBuffer buffer;
         const auto epoch = QDateTime(QDate(2026,11,18),QTime(12,34,56)).toMSecsSinceEpoch()*1000;
-        const auto first = QStringLiteral("[RX] [12:34:56.123456] ");
-        const auto second = QStringLiteral("[RX] [12:34:56.123912] ");
-        const auto third = QStringLiteral("[RX] [12:34:56.124000] ");
+        const auto first = QStringLiteral("[12:34:56.123456] ");
+        const auto second = QStringLiteral("[12:34:56.123912] ");
+        const auto third = QStringLiteral("[12:34:56.124000] ");
         const auto prefix = QStringLiteral("中").toUtf8();
         buffer.append(prefix.left(2),epoch+123456);
         QVERIFY(ByteFormatter::format(buffer,{false}).text.isEmpty());
@@ -96,20 +96,28 @@ private slots:
         buffer.append(chinese.mid(2)+"\r",0,Direction::Rx);
         buffer.append("\r\n",0,Direction::Tx);
         buffer.append("\nreply\n",0,Direction::Rx);
-        QCOMPARE(ByteFormatter::format(buffer,{false,false}).text,
-                 QStringLiteral("[TX] command\n[RX] 中\n[TX] \n[RX] reply\n"));
-        QCOMPARE(ByteFormatter::format(buffer,{false,false,false,true}).text,QString("[TX] command\n[TX] \n"));
-        QCOMPARE(ByteFormatter::format(buffer,{false,false,true,false}).text,QStringLiteral("[RX] 中\n[RX] reply\n"));
+        const auto traffic = ByteFormatter::format(buffer,{false,false});
+        QCOMPARE(traffic.text, QStringLiteral("command\n中\n\nreply\n"));
+        QCOMPARE(traffic.txLineStarts, (QList<int>{0,10}));
+        QCOMPARE(ByteFormatter::format(buffer,{false,false,false,true}).text,QString("command\n\n"));
+        QCOMPARE(ByteFormatter::format(buffer,{false,false,true,false}).text,QStringLiteral("中\nreply\n"));
         QVERIFY(ByteFormatter::format(buffer,{false,false,false,false}).text.isEmpty());
+
+        ReceiveBuffer timestamped;
+        const auto epoch = QDateTime(QDate(2026,11,18),QTime(12,34,56)).toMSecsSinceEpoch()*1000;
+        timestamped.append("command",epoch+123456,Direction::Tx);
+        const auto timed = ByteFormatter::format(timestamped,{false});
+        QCOMPARE(timed.text,QStringLiteral("[12:34:56.123456] command"));
+        QCOMPARE(timed.txLineStarts,(QList<int>{0}));
     }
     void independentFormattingAndLimits() {
         MemoryByteSource source; ReceiveSession session(source); session.setShowTimestamps(false); source.begin();
         source.push(QByteArray::fromHex("00ff")); session.setHexMode(true);
-        QCOMPARE(session.displayText(),QString("[RX] 00 FF"));
+        QCOMPARE(session.displayText(),QString("00 FF"));
         session.setDisplayPaused(true);
         source.push(QByteArray(ReceiveBuffer::Capacity+40,'A'));
         QTRY_VERIFY(session.cacheLimited());
-        QCOMPARE(session.displayText(),QString("[RX] 00 FF"));
+        QCOMPARE(session.displayText(),QString("00 FF"));
         QCOMPARE(session.receivedBytes(),qulonglong(ReceiveBuffer::Capacity+42));
         session.setDisplayPaused(false);
         QVERIFY(session.displayText().size()<=ReceiveBuffer::Capacity);

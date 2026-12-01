@@ -1,4 +1,6 @@
 #include "numericstream.h"
+#include "plothistory.h"
+#include "core/receivetime.h"
 #include <QSet>
 #include <algorithm>
 #include <cmath>
@@ -11,8 +13,8 @@ bool numeric(const QVariant &value,double &number) {
     number=value.toDouble(); return std::isfinite(number);
 }
 }
-NumericStream::NumericStream(QObject *parent):QObject(parent) {
-    m_clock.start(); m_publish.setInterval(50);
+NumericStream::NumericStream(QObject *parent):QObject(parent),m_startNs(ReceiveTime::monotonicNs()) {
+    m_publish.setInterval(50);
     connect(&m_publish,&QTimer::timeout,this,[this] {
         if(m_schemaDirty) { m_schemaDirty=false; emit channelsChanged(); }
         if(m_dirty) { m_dirty=false; emit samplesChanged(); }
@@ -20,8 +22,11 @@ NumericStream::NumericStream(QObject *parent):QObject(parent) {
     m_publish.start();
 }
 bool NumericStream::hasChannel(const QString &key) const { return m_history.find(key)!=m_history.end(); }
-void NumericStream::appendFrame(const DecodedFrame &frame) {
-    const double now=m_clock.nsecsElapsed()/1e9; m_latestTime=now;
+void NumericStream::appendFrame(const DecodedFrame &frame, qint64 receivedNs) {
+    if(receivedNs<0) receivedNs=ReceiveTime::monotonicNs();
+    const double now=std::max(m_latestTime,(receivedNs-m_startNs)/1e9);
+    m_latestTime=now;
+    const double cutoff=now-PlotHistory::DurationSeconds;
     ++m_frame;
     QVariantList channels = frame.sparseFields ? m_channels : QVariantList();
     QSet<QString> present;
@@ -54,7 +59,7 @@ void NumericStream::appendFrame(const DecodedFrame &frame) {
             continue;
         }
         auto &history=it->second;
-        while(!history.empty() && (history.size()>MaxPoints || history.front().time<now-60)) history.pop_front();
+        while(!history.empty() && (history.size()>MaxPoints || history.front().time<cutoff)) history.pop_front();
         ++it;
     }
     if(channels!=m_channels) { m_channels=channels; m_schemaDirty=true; }
@@ -62,14 +67,15 @@ void NumericStream::appendFrame(const DecodedFrame &frame) {
 }
 QVector<QPointF> NumericStream::points(const QString &key,double since,double until) const {
     QVector<QPointF> result; const auto found=m_history.find(key); if(found==m_history.end()) return result;
-    const auto &history=found->second; bool previous=false; QPointF last;
-    for(const auto &sample:history) {
-        const QPointF point(sample.time,sample.value);
-        if(point.x()>until) break;
-        if(point.x()<since) { previous=true; last=point; continue; }
-        if(previous) { result.append(last); previous=false; }
-        result.append(point);
-    }
+    const auto &history=found->second;
+    const auto first=std::lower_bound(history.cbegin(),history.cend(),since,
+                                      [](const Sample &sample,double time) { return sample.time<time; });
+    const auto last=std::upper_bound(first,history.cend(),until,
+                                     [](double time,const Sample &sample) { return time<sample.time; });
+    if(last==first) return result;
+    auto begin=first; if(begin!=history.cbegin()) --begin; // keep at most one point before since for line continuity
+    result.reserve(last-begin);
+    for(auto it=begin;it!=last;++it) result.append(QPointF(it->time,it->value));
     return result;
 }
 QVector<QPointF> NumericStream::xyPoints(const QString &xKey,const QString &yKey) const {
@@ -90,6 +96,23 @@ QVector<QPointF> NumericStream::xyPoints(const QString &xKey,const QString &yKey
 }
 void NumericStream::clear() {
     m_frame=0;
-    m_history.clear(); m_channels.clear(); m_clock.restart(); m_latestTime=0;
+    m_history.clear(); m_channels.clear(); m_startNs=ReceiveTime::monotonicNs(); m_latestTime=0;
     m_dirty=false; m_schemaDirty=false; emit channelsChanged(); emit samplesChanged();
+}
+
+QVector<NumericStream::ExportRow> NumericStream::exportRows(const QStringList &keys) const {
+    std::map<quint64,ExportRow> rows;
+    for(qsizetype column=0;column<keys.size();++column) {
+        const auto found=m_history.find(keys[column]);
+        if(found==m_history.end()) continue;
+        for(const auto &sample:found->second) {
+            auto [it,inserted]=rows.try_emplace(sample.frame,ExportRow{sample.frame,sample.time,{}});
+            if(inserted) for(qsizetype i=0;i<keys.size();++i) it->second.values.append(QString());
+            it->second.values[column]=QString::number(sample.value,'g',17);
+        }
+    }
+    QVector<ExportRow> result;
+    result.reserve(rows.size());
+    for(auto &[frame,row]:rows) result.append(std::move(row));
+    return result;
 }

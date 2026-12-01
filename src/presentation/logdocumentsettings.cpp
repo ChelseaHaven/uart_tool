@@ -2,20 +2,25 @@
 #include "dockwindowcontroller.h"
 #include "componentdragcontroller.h"
 #include "sendtimer.h"
+#include "keybindinginput.h"
 #include "plotting/timeseriesplot.h"
 #include "plotting/xyplot.h"
 #include <QSyntaxHighlighter>
+#include <QTextBlock>
+#include <algorithm>
 #include <qqml.h>
 
 class LogDocumentSettings::DirectionHighlighter : public QSyntaxHighlighter {
 public:
     explicit DirectionHighlighter(QObject *parent) : QSyntaxHighlighter(parent) {}
     QColor rxColor, txColor;
+    QList<int> txLineStarts;
 
 protected:
     void highlightBlock(const QString &line) override {
-        const auto color = line.startsWith(QLatin1String("[TX] ")) ? txColor
-                         : line.startsWith(QLatin1String("[RX] ")) ? rxColor : QColor();
+        const bool tx = std::binary_search(txLineStarts.cbegin(), txLineStarts.cend(),
+                                           currentBlock().position());
+        const auto color = tx ? txColor : rxColor;
         if (color.isValid()) setFormat(0, line.size(), color);
     }
 };
@@ -35,6 +40,18 @@ void LogDocumentSettings::setTxColor(const QColor &color) {
     m_highlighter->txColor = color;
     m_highlighter->rehighlight();
     emit colorsChanged();
+}
+void LogDocumentSettings::setTxLineStarts(const QList<int> &starts) {
+    m_highlighter->txLineStarts = starts;
+}
+void LogDocumentSettings::refreshColors() {
+    m_highlighter->rehighlight();
+}
+void LogDocumentSettings::replaceText(const QString &text) {
+    auto *document=m_document ? m_document->textDocument() : nullptr;
+    if(!document) return;
+    // QSyntaxHighlighter already handles replacement; do not rehighlight twice.
+    document->setPlainText(text);
 }
 void LogDocumentSettings::configure() {
     auto *document = m_document ? m_document->textDocument() : nullptr;
@@ -63,4 +80,5 @@ void registerUartUiTypes() {
     Q_UNUSED(componentDrag)
     static const int sendTimerType=qmlRegisterType<SendTimer>("Uart.Ui",1,0,"SendTimer");
     Q_UNUSED(sendTimerType)
+    qmlRegisterType<KeyBindingInput>("Uart.Ui",1,0,"KeyBindingInput");
 }

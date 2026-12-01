@@ -19,6 +19,9 @@ public:
     void setTxColor(const QColor &color);
     QQuickTextDocument *document() const { return m_document; }
     void setDocument(QQuickTextDocument *document);
+    Q_INVOKABLE void setTxLineStarts(const QList<int> &starts);
+    Q_INVOKABLE void refreshColors();
+    Q_INVOKABLE void replaceText(const QString &text);
 signals:
     void documentChanged();
     void colorsChanged();

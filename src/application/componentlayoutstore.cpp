@@ -1,4 +1,5 @@
 #include "componentlayoutstore.h"
+#include "core/keybindingkey.h"
 
 #include <QFile>
 #include <QJsonArray>
@@ -14,25 +15,60 @@ constexpr int CanvasLimit = 8192;
 constexpr auto SettingsKey = "workspace/componentLayout";
 constexpr auto Format = "uart-tool.component-layout";
 
-QJsonObject normalizeSend(const QJsonObject &send) {
-    const auto mode = send.value("mode").toInt();
-    const auto ending = send.value("ending").toString();
+QString normalizeLimit(const QJsonValue &value) {
+    const auto text = value.toString().trimmed().left(48);
+    bool ok = false;
+    const auto number = text.toDouble(&ok);
+    return ok && std::isfinite(number) ? text : QString();
+}
+
+QJsonArray normalizeParameters(const QJsonArray &rows) {
     QJsonArray parameters;
-    const auto rows = send.value("parameters").toArray();
     for (qsizetype i = 0; i < qMin<qsizetype>(32, rows.size()); ++i) {
         const auto row = rows.at(i).toObject();
         const auto step = row.value("step").toString().left(48);
         bool ok = false;
         const auto stepNumber = step.toDouble(&ok);
+        auto minimum = normalizeLimit(row.value("minimum"));
+        auto maximum = normalizeLimit(row.value("maximum"));
+        if (!minimum.isEmpty() && !maximum.isEmpty() && minimum.toDouble() > maximum.toDouble()) {
+            minimum.clear();
+            maximum.clear();
+        }
         parameters.append(QJsonObject{{"name", row.value("name").toString().left(64)},
-                                     {"value", row.value("value").toString().left(48)},
+                                     {"value", row.value("value").toString().left(67)},
+                                     {"minimum", minimum}, {"maximum", maximum},
                                      {"step", ok && std::isfinite(stepNumber) && stepNumber > 0 ? step : QStringLiteral("0.1")}});
     }
+    return parameters;
+}
+
+QJsonObject normalizeSend(const QJsonObject &send) {
+    const auto mode = send.value("mode").toInt();
+    const auto ending = send.value("ending").toString();
     return {{"mode", qBound(0, mode, 2)}, {"text", send.value("text").toString()},
             {"ending", ending == "none" || ending == "cr" || ending == "crlf" ? ending : QStringLiteral("lf")},
             {"repeat", send.value("repeat").toBool()},
             {"intervalMs", send.value("intervalMs").toString(QStringLiteral("1000")).left(10)},
-            {"parameters", parameters}};
+            {"parameters", normalizeParameters(send.value("parameters").toArray())}};
+}
+
+QJsonArray normalizeBindings(const QJsonArray &rows) {
+    QJsonArray result;
+    for (qsizetype i = 0; i < qMin<qsizetype>(24, rows.size()); ++i) {
+        const auto row = rows.at(i).toObject();
+        const auto key = row.value("keyCode").toInt();
+        const auto ending = row.value("ending").toString(QStringLiteral("crlf"));
+        result.append(QJsonObject{{"keyCode", isBindingKey(key) ? key : 0},
+                                 {"command", row.value("command").toString().left(65536)},
+                                 {"mode", qBound(0, row.value("mode").toInt(row.value("hex").toBool() ? 1 : 0), 2)},
+                                 {"parameters", normalizeParameters(row.value("parameters").toArray())},
+                                 {"repeat", row.value("repeat").toBool(true)},
+                                 {"intervalMs", qBound(0, row.value("intervalMs").toInt(100), 60000)},
+                                 {"ending", ending == "lf" || ending == "cr" || ending == "crlf"
+                                      ? ending : QStringLiteral("none")}});
+    }
+    return result;
 }
 
 QJsonObject normalizeLayout(const QJsonObject &source, QString &error) {
@@ -48,27 +84,39 @@ QJsonObject normalizeLayout(const QJsonObject &source, QString &error) {
     }
 
     QJsonArray components;
+    bool hasGlobalVariables = false;
     for (const auto &value : input) {
         const auto item = value.toObject();
         const auto type = item.value("type").toString();
-        if (type != "time-plot" && type != "xy-plot" && type != "quick-send") {
+        if (type != "time-plot" && type != "xy-plot" && type != "quick-send" && type != "key-bindings"
+            && type != "global-variables") {
             error = QStringLiteral("布局包含未知的组件类型。");
             return {};
         }
-        const int minimumWidth = type == "quick-send" ? 384 : 300;
+        const int minimumWidth = type == "quick-send" ? (item.value("send").toObject().value("mode").toInt()==2 ? 320 : 280) : type == "key-bindings" ? 220
+                                : type == "global-variables" ? 240 : 300;
+        const int minimumHeight = type == "quick-send" || type == "global-variables" || type == "key-bindings" ? 130 : 200;
         const auto x = item.value("x").toDouble(-1);
         const auto y = item.value("y").toDouble(-1);
         const auto width = item.value("width").toDouble(-1);
         const auto height = item.value("height").toDouble(-1);
-        if (x < 0 || y < 0 || width < minimumWidth || height < 200
+        if (x < 0 || y < 0 || width < minimumWidth || height < minimumHeight
             || x + width > CanvasLimit + 0.001 || y + height > CanvasLimit + 0.001) {
             error = QStringLiteral("布局中的组件位置或尺寸无效。");
             return {};
         }
         QJsonObject component{{"type", type}, {"x", x}, {"y", y}, {"width", width}, {"height", height}};
         if (type == "quick-send") {
-            component["name"] = item.value("name").toString().trimmed().left(40);
             component["send"] = normalizeSend(item.value("send").toObject());
+        } else if (type == "key-bindings") {
+            component["bindings"] = normalizeBindings(item.value("bindings").toArray());
+        } else if (type == "global-variables") {
+            if (hasGlobalVariables) {
+                error = QStringLiteral("一个布局只能包含一个全局变量组件。");
+                return {};
+            }
+            hasGlobalVariables = true;
+            component["variables"] = normalizeParameters(item.value("variables").toArray());
         } else {
             component["focusEnabled"] = item.value("focusEnabled").toBool(true);
             const auto addReference = [&](const QString &enabledKey, const QString &valueKey) {
@@ -77,7 +125,23 @@ QJsonObject normalizeLayout(const QJsonObject &source, QString &error) {
                 component[valueKey] = std::isfinite(level) ? level : 0.0;
             };
             if (type == "time-plot") {
-                addReference(QStringLiteral("referenceEnabled"), QStringLiteral("referenceValue"));
+                QJsonArray sourceLines;
+                if(item.value("referenceLines").isArray()) sourceLines=item.value("referenceLines").toArray();
+                else {
+                    // Import layouts from the single-line and initial multi-line versions.
+                    sourceLines.append(QJsonObject{{"enabled",item.value("referenceEnabled").toBool(true)},
+                        {"value",item.value("referenceValue").toDouble()}});
+                    for(const auto &line:item.value("extraReferenceLines").toArray()) sourceLines.append(line);
+                }
+                QJsonArray lines;
+                for(const auto &entry:sourceLines) {
+                    const auto line=entry.toObject();
+                    const auto value=line.value("value");
+                    if(!value.isDouble() || !std::isfinite(value.toDouble())) continue;
+                    lines.append(QJsonObject{{"enabled",line.value("enabled").toBool(true)},{"value",value}});
+                    if(lines.size()>=128) break;
+                }
+                component["referenceLines"]=lines;
             } else {
                 addReference(QStringLiteral("xReferenceEnabled"), QStringLiteral("xReferenceValue"));
                 addReference(QStringLiteral("yReferenceEnabled"), QStringLiteral("yReferenceValue"));

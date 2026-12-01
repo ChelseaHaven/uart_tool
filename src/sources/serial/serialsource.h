@@ -3,6 +3,7 @@
 #include "core/bytesink.h"
 #include <QSerialPort>
 #include <QSerialPortInfo>
+#include <QThread>
 #include <functional>
 
 struct SerialSettings {
@@ -24,21 +25,24 @@ class SerialSource final : public ByteSource, public ByteSink {
 public:
     using PortScanner = std::function<QList<QSerialPortInfo>()>;
     explicit SerialSource(PortScanner scanner = QSerialPortInfo::availablePorts, QObject *parent = nullptr);
+    ~SerialSource() override;
     QList<SerialPortDescriptor> availablePorts() const;
     bool open(const SerialSettings &settings);
     void close() override;
-    bool isOpen() const override { return m_serial.isOpen(); }
-    bool isWritable() const override { return isOpen() && m_serial.isWritable(); }
+    bool isOpen() const override { return m_open; }
+    bool isWritable() const override { return m_open; }
     ByteWriteResult writeBytes(const QByteArray &bytes) override;
     QString activePort() const { return m_activePort; }
     QString errorText() const { return m_error; }
 signals:
     void errorChanged();
 private:
-    QSerialPort m_serial;
+    class Device;
+    QThread m_ioThread;
+    Device *m_device;
     PortScanner m_scanner;
     QString m_activePort, m_error;
-    bool m_opening = false, m_closing = false;
-    void readAvailable();
+    bool m_open = false;
+    void drainReads();
     void setError(const QString &message);
 };
