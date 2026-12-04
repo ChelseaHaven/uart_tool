@@ -23,7 +23,7 @@ public:
     Q_INVOKABLE bool hasChannel(const QString &key) const;
     void appendFrame(const DecodedFrame &frame, qint64 receivedNs = -1);
     void clear();
-    struct ExportRow { quint64 frame; double time; QStringList values; };
+    struct ExportRow { quint64 frame; double time; QVector<QPair<qsizetype,double>> values; };
     QVector<ExportRow> exportRows(const QStringList &keys) const;
 signals:
     void channelsChanged();

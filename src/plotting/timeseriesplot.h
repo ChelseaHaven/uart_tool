@@ -10,6 +10,7 @@ class TimeSeriesPlot : public InteractivePlot {
     Q_OBJECT
     Q_PROPERTY(NumericStream *stream READ stream WRITE setStream NOTIFY streamChanged)
     Q_PROPERTY(QStringList channels READ channels WRITE setChannels NOTIFY channelsChanged)
+    Q_PROPERTY(QStringList exportChannels READ exportChannels WRITE setExportChannels NOTIFY exportChannelsChanged)
     Q_PROPERTY(bool selecting READ selecting WRITE setSelecting NOTIFY selectionChanged)
     Q_PROPERTY(bool hasSelection READ hasSelection NOTIFY selectionChanged)
     Q_PROPERTY(QString selectionLabel READ selectionLabel NOTIFY selectionChanged)
@@ -29,6 +30,8 @@ public:
     void setStream(NumericStream *stream);
     QStringList channels() const { return m_channels; }
     void setChannels(const QStringList &channels);
+    QStringList exportChannels() const { return m_exportChannels; }
+    void setExportChannels(const QStringList &channels);
     bool referenceEnabled() const { return m_referenceEnabled; }
     void setReferenceEnabled(bool enabled);
     double referenceValue() const { return m_referenceValue; }
@@ -56,6 +59,7 @@ public:
 signals:
     void streamChanged(); void channelsChanged(); void pausedChanged(); void colorsChanged(); void viewChanged();
     void referenceChanged();
+    void exportChannelsChanged();
     void selectionChanged();
 protected:
     void mousePressEvent(QMouseEvent *event) override;
@@ -77,6 +81,7 @@ private:
     void fitVisibleY();
     QPointer<NumericStream> m_stream;
     QStringList m_channels;
+    QStringList m_exportChannels;
     QVector<QVector<QPointF>> m_points;
     QColor m_text=QColor("#8497aa"),m_grid=QColor("#d9e2eb");
     double m_end=0;

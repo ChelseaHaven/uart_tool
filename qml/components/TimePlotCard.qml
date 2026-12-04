@@ -42,6 +42,19 @@ ComponentFrame {
     }
     readonly property var channels: series ? series.channels : []
     property var selectedKeys: []
+    property var exportKeys: []
+    readonly property alias exportParameterPopup: exportParameters
+    function openExportParameters() {
+        exportKeys=exportKeys.filter(key=>series.hasChannel(key))
+        if(exportKeys.length===0)
+            exportKeys=selectedKeys.length ? selectedKeys.slice() : channels.map(channel=>channel.key)
+        exportParameters.open()
+    }
+    function toggleExportChannel(key,checked) {
+        const keys=exportKeys.filter(value=>value!==key)
+        if(checked) keys.push(key)
+        exportKeys=keys
+    }
     property string exportNotice: ""
     property bool exportBusy: false
     property var activeExportDialog: null
@@ -102,8 +115,8 @@ ComponentFrame {
             visible: !plot.selecting
             description: "区间导出"
             primary: plot.selecting
-            enabled: card.selectedKeys.length>0
-            onClicked: { plot.selecting=!plot.selecting; card.exportNotice="" }
+            enabled: card.channels.length>0
+            onClicked: card.openExportParameters()
         },
         PlotIconButton {
             visible: !plot.selecting
@@ -262,6 +275,62 @@ ComponentFrame {
 
         }
     }
+    Popup {
+        id: exportParameters
+        objectName: "exportParametersPopup_"+card.instanceId
+        parent: card.Overlay.overlay || card
+        width: 300; padding: 10; focus: true
+        onAboutToShow: {
+            const point=card.mapToItem(parent,Math.max(0,card.width-width),38)
+            x=Math.max(0,Math.min(point.x,parent.width-width))
+            y=Math.max(0,Math.min(point.y,parent.height-height))
+        }
+        background: Rectangle { color: Theme.surface; border.color: Theme.border; radius: 8 }
+        contentItem: ColumnLayout {
+            spacing: 6
+            Text { text: "选择导出参数"; color: Theme.text; font.bold: true }
+            RowLayout {
+                AppButton {
+                    objectName: "selectAllExportChannels_"+card.instanceId
+                    text: "全选"; implicitWidth: 58; implicitHeight: 28
+                    onClicked: card.exportKeys=card.channels.map(channel=>channel.key)
+                }
+                AppButton { text: "清空"; implicitWidth: 58; implicitHeight: 28; onClicked: card.exportKeys=[] }
+                Text { text: "已选 "+card.exportKeys.length; color: Theme.secondary }
+            }
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Math.min(240,card.channels.length*34)
+                contentWidth: availableWidth; clip: true
+                Column {
+                    id: exportChannelList
+                    width: parent.width
+                    Repeater {
+                        model: card.channels
+                        CheckDelegate {
+                            required property var modelData
+                            required property int index
+                            objectName: "exportChannel_"+card.instanceId+"_"+index
+                            width: exportChannelList.width; height: 34; text: modelData.name
+                            checked: card.exportKeys.indexOf(modelData.key)>=0
+                            onToggled: card.toggleExportChannel(modelData.key,checked)
+                        }
+                    }
+                }
+            }
+            AppButton {
+                objectName: "beginTimeRangeExport_"+card.instanceId
+                text: "开始选区"; Layout.fillWidth: true; implicitHeight: 30
+                enabled: card.exportKeys.length>0
+                onClicked: {
+                    plot.exportChannels=card.exportKeys
+                    plot.selecting=true
+                    card.exportNotice=""
+                    exportParameters.close()
+                }
+            }
+        }
+    }
     Component {
         id: exportDialogFactory
         Files.FileDialog {
@@ -292,6 +361,9 @@ ComponentFrame {
     }
     Connections {
         target: card.series
-        function onChannelsChanged() { card.selectedKeys=card.selectedKeys.filter(key=>card.series.hasChannel(key)) }
+        function onChannelsChanged() {
+            card.selectedKeys=card.selectedKeys.filter(key=>card.series.hasChannel(key))
+            card.exportKeys=card.exportKeys.filter(key=>card.series.hasChannel(key))
+        }
     }
 }

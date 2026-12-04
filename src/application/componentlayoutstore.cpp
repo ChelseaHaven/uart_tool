@@ -59,10 +59,18 @@ QJsonArray normalizeBindings(const QJsonArray &rows) {
         const auto row = rows.at(i).toObject();
         const auto key = row.value("keyCode").toInt();
         const auto ending = row.value("ending").toString(QStringLiteral("crlf"));
+        auto release=row.value("release").toObject();
+        if(!release.contains("ending")) release["ending"]=QStringLiteral("crlf");
+        auto normalizedRelease=normalizeSend(release);
+        normalizedRelease["repeat"]=release.value("repeat").toBool(false);
+        normalizedRelease["intervalMs"]=qBound(0,release.value("intervalMs").toInt(100),60000);
+        normalizedRelease["count"]=qMax(0,release.value("count").toInt(0));
+        normalizedRelease["enabled"]=release.value("enabled").toBool(false);
         result.append(QJsonObject{{"keyCode", isBindingKey(key) ? key : 0},
                                  {"command", row.value("command").toString().left(65536)},
                                  {"mode", qBound(0, row.value("mode").toInt(row.value("hex").toBool() ? 1 : 0), 2)},
                                  {"parameters", normalizeParameters(row.value("parameters").toArray())},
+                                 {"release",normalizedRelease},
                                  {"repeat", row.value("repeat").toBool(true)},
                                  {"intervalMs", qBound(0, row.value("intervalMs").toInt(100), 60000)},
                                  {"ending", ending == "lf" || ending == "cr" || ending == "crlf"

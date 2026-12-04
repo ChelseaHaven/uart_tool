@@ -23,6 +23,8 @@ signals:
     void enabledChanged();
     void keyPressed(int key);
     void keyReleased(int key);
+    void keyCanceled(int key);
+    void keysCanceled();
     void stopRequested();
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;

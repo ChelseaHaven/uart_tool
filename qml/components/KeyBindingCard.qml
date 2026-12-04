@@ -22,14 +22,17 @@ ComponentFrame {
 
     function addBinding() {
         bindings.append({keyCode: 0, command: "", mode: 0, repeat: true, intervalMs: 100,
-            ending: "crlf", dictionaryDraft: "[]"})
+            ending: "crlf", dictionaryDraft: "[]", releaseEnabled:false, releaseCommand:"",
+            releaseMode:0, releaseEnding:"crlf", releaseDictionaryDraft:"[]", releaseRepeat:false, releaseIntervalMs:100, releaseCount:0})
     }
     function snapshotBindings() {
         return Array.from({length: bindings.count}, (_, index) => {
             const row = bindings.get(index)
             return {keyCode: row.keyCode, command: row.command, mode: row.mode,
                 repeat: row.repeat, intervalMs: row.intervalMs, ending: row.ending,
-                parameters: bindingRows.itemAt(index).snapshotParameters()}
+                parameters: bindingRows.itemAt(index).snapshotParameters(),
+                release:{enabled:row.releaseEnabled,text:row.releaseCommand,mode:row.releaseMode,
+                    ending:row.releaseEnding,repeat:row.releaseRepeat,intervalMs:row.releaseIntervalMs,count:row.releaseCount,parameters:bindingRows.itemAt(index).snapshotReleaseParameters()}}
         })
     }
     function restoreBindings(rows) {
@@ -37,7 +40,11 @@ ComponentFrame {
         for (const row of rows) {
             bindings.append({keyCode: row.keyCode, command: row.command, mode: row.mode ?? (row.hex ? 1 : 0),
                 repeat: row.repeat, intervalMs: row.intervalMs, ending: row.ending ?? "crlf",
-                dictionaryDraft: JSON.stringify(row.parameters ?? [])})
+                dictionaryDraft: JSON.stringify(row.parameters ?? []),
+                releaseEnabled:row.release?.enabled ?? false, releaseCommand:row.release?.text ?? "",
+                releaseMode:row.release?.mode ?? 0, releaseEnding:row.release?.ending ?? "crlf",
+                releaseDictionaryDraft:JSON.stringify(row.release?.parameters ?? []),
+                releaseRepeat:row.release?.repeat ?? false, releaseIntervalMs:Number(row.release?.intervalMs ?? 100), releaseCount:Number(row.release?.count ?? 0)})
         }
     }
     function learnKey(index, key) {
@@ -74,6 +81,22 @@ ComponentFrame {
                 message = "第 " + (i + 1) + " 条绑定：" + encoded.error
                 return
             }
+            if(row.releaseEnabled) {
+                if(row.releaseRepeat && (row.releaseIntervalMs<10 || row.releaseIntervalMs>60000)) {
+                    message="第 "+(i+1)+" 条请填写有效的抬起连发周期（10–60000 ms）"
+                    return
+                }
+                if(row.releaseRepeat && row.releaseCount<0) {
+                    message="第 "+(i+1)+" 条请填写有效的抬起发送次数，0 表示无限。"
+                    return
+                }
+                const released=editor.encodeRelease()
+                if(released.error) {
+                    message="第 "+(i+1)+" 条抬起发送："+released.error
+                    return
+                }
+                editor.releasePayload=released.text
+            }
             editor.payload = encoded.text
             editor.closeSettings()
             keys.push(row.keyCode)
@@ -84,8 +107,9 @@ ComponentFrame {
         activateForKeyboard()
         runRequested()
     }
-    function send(row) {
-        if (sender.sendWithVariables(row.payload, row.mode === 1, row.ending,
+    function send(row, released=false) {
+        if (sender.sendWithVariables(released ? row.releasePayload : row.payload,
+                (released ? row.releaseMode : row.mode)===1,released ? row.releaseEnding : row.ending,
                 variableSource ? variableSource.variableValues() : [])) return true
         message = sender.statusText
         stopRequested()
@@ -144,22 +168,32 @@ ComponentFrame {
                         required property bool repeat
                         required property int intervalMs
                         required property string ending
+                        required property bool releaseEnabled
+                        required property string releaseCommand
+                        required property int releaseMode
+                        required property string releaseEnding
+                        required property string releaseDictionaryDraft
+                        required property bool releaseRepeat
+                        required property int releaseIntervalMs
+                        required property int releaseCount
+                        property double releaseSent: 0
+                        property bool editingRelease: false
+                        property string releasePayload: ""
                         readonly property alias settingsPopup: bindingSettings
                         property bool held: false
                         property string payload: ""
                         function closeSettings() { bindingSettings.close() }
-                        function snapshotParameters() {
-                            return dictionaryEditor.item ? dictionaryEditor.item.snapshotParameters()
-                                : JSON.parse(dictionaryDraft)
-                        }
-                        function encode() {
-                            return dictionaryEditor.item ? dictionaryEditor.item.encode() : {text: command}
-                        }
-                        function changeMode(nextMode) {
-                            if (mode === 2)
-                                bindings.setProperty(index, "dictionaryDraft", JSON.stringify(snapshotParameters()))
-                            bindings.setProperty(index, "mode", nextMode)
-                            card.message = ""
+                        function snapshotParameters() { return pressEditor.snapshotParameters() }
+                        function snapshotReleaseParameters() { return releaseEditor.snapshotParameters() }
+                        function encode() { return pressEditor.encode() }
+                        function encodeRelease() { return releaseEditor.encode() }
+                        function releaseMorePending() { return releaseCount===0 || releaseSent<releaseCount }
+                        function sendRelease() {
+                            if(!releaseMorePending()) { releaseTimer.stop(); return false }
+                            if(!card.send(row,true)) return false
+                            ++releaseSent
+                            if(!releaseMorePending()) releaseTimer.stop()
+                            return true
                         }
                         width: 38; height: 38
                         z: tileGesture.sorting ? 10 : 0
@@ -171,18 +205,42 @@ ComponentFrame {
                             id: repeatTimer
                             onTick: { if (card.running && row.held) card.send(row) }
                         }
+                        SendTimer {
+                            id: releaseTimer
+                            onTick: {
+                                if(!card.running || row.held || !row.releaseEnabled || !row.sendRelease()) stop()
+                            }
+                        }
                         Connections {
                             target: input
+                            function onKeysCanceled() {
+                                row.held=false
+                                repeatTimer.stop()
+                                releaseTimer.stop()
+                            }
                             function onKeyPressed(key) {
                                 if (key !== row.keyCode) return
+                                releaseTimer.stop()
                                 row.held = true
                                 if (card.send(row) && card.running && row.repeat)
                                     repeatTimer.start(row.intervalMs)
                             }
                             function onKeyReleased(key) {
                                 if (key !== row.keyCode) return
+                                const wasHeld=row.held
                                 row.held = false
                                 repeatTimer.stop()
+                                if(wasHeld && card.running && row.releaseEnabled && card.sender.connected) {
+                                    row.releaseSent=0
+                                    if(row.sendRelease() && card.running && row.releaseRepeat && row.releaseMorePending())
+                                        releaseTimer.start(row.releaseIntervalMs)
+                                }
+                            }
+                            function onKeyCanceled(key) {
+                                if(key!==row.keyCode) return
+                                row.held=false
+                                repeatTimer.stop()
+                                releaseTimer.stop()
                             }
                         }
 
@@ -316,83 +374,43 @@ ComponentFrame {
                                     width: settingsScroll.availableWidth
                                     spacing: 5
                                     RowLayout {
-                                        Layout.fillWidth: true; spacing: 5
-                                        AppTextField {
-                                            objectName: "keyBindingCommand_" + row.index
-                                            Layout.fillWidth: true; Layout.minimumWidth: 45
-                                            implicitHeight: 29
-                                            enabled: !card.running
-                                            visible: row.mode !== 2
-                                            placeholderText: row.mode === 1 ? "HEX，如 AA 01" : "发送内容"
-                                            text: row.command
-                                            maximumLength: 65536
-                                            selectByMouse: true
-                                            onTextEdited: bindings.setProperty(row.index, "command", text)
-                                        }
-                                        Item { Layout.fillWidth: true; visible: row.mode === 2 }
-                                        AppButton {
-                                            objectName: "addBindingParameter_" + row.index
-                                            visible: row.mode === 2
-                                            text: "＋ 参数"; implicitHeight: 29
-                                            enabled: !card.running && dictionaryEditor.item?.canAddParameter === true
-                                            onClicked: dictionaryEditor.item.addParameter()
-                                        }
-
-                                    }
-                                    RowLayout {
-                                        Layout.fillWidth: true; spacing: 5
-                                        ConfigCombo {
-                                            objectName: "keyBindingMode_" + row.index
-                                            Accessible.name: "发送格式"
-                                            Layout.fillWidth: false; Layout.preferredWidth: 74
-                                            implicitHeight: 29
-                                            enabled: !card.running
-                                            model: ["文本", "HEX", "字典"]
-                                            currentIndex: row.mode
-                                            onActivated: index => row.changeMode(index)
-                                        }
-                                        SendEndingCombo {
-                                            objectName: "keyBindingEnding_" + row.index
-                                            Layout.preferredWidth: 88; implicitHeight: 29
-                                            enabled: !card.running
-                                            currentIndex: model.findIndex(option => option.value === row.ending)
-                                            onActivated: index => bindings.setProperty(row.index, "ending", valueAt(index))
-                                        }
-                                        CheckBox {
-                                            text: "连发"; padding: 0; font.pixelSize: 11
-                                            enabled: !card.running
-                                            checked: row.repeat
-                                            onToggled: bindings.setProperty(row.index, "repeat", checked)
-                                        }
-                                        AppTextField {
-                                            id: interval
-                                            objectName: "keyBindingInterval_" + row.index
-                                            Accessible.name: "连发周期（毫秒）"
-                                            Layout.fillWidth: true; Layout.minimumWidth: 44; Layout.maximumWidth: 75
-                                            implicitHeight: 29
-                                            enabled: !card.running && row.repeat
-                                            maximumLength: 5
-                                            validator: IntValidator { bottom: 10; top: 60000 }
-                                            Binding {
-                                                target: interval; property: "text"
-                                                when: !interval.activeFocus
-                                                value: String(row.intervalMs || "")
-                                                restoreMode: Binding.RestoreNone
-                                            }
-                                            onTextEdited: bindings.setProperty(row.index, "intervalMs",
-                                                acceptableInput ? Number(text) : 0)
-                                        }
-                                        Text { text: "ms"; color: Theme.secondary; font.pixelSize: 11 }
-                                    }
-                                    Loader {
-                                        id: dictionaryEditor
                                         Layout.fillWidth: true
-                                        Layout.preferredHeight: item ? item.implicitHeight : 0
-                                        visible: active
-                                        active: row.mode === 2
+                                        AppButton {
+                                            objectName: "keyPressTab_"+row.index
+                                            text: "按下发送"; implicitHeight: 29
+                                            primary: !row.editingRelease
+                                            onClicked: row.editingRelease=false
+                                        }
+                                        AppButton {
+                                            objectName: "keyReleaseTab_"+row.index
+                                            text: "抬起发送"; implicitHeight: 29
+                                            primary: row.editingRelease
+                                            onClicked: row.editingRelease=true
+                                        }
+                                    }
+                                    CheckBox {
+                                        objectName: "enableKeyRelease_"+row.index
+                                        visible: row.editingRelease
+                                        text: "启用抬起发送"
                                         enabled: !card.running
-                                        sourceComponent: ParameterSendEditor { expandRows: true; allowVariableReferences: true }
-                                        onLoaded: item.restoreParameters(JSON.parse(row.dictionaryDraft))
+                                        checked: row.releaseEnabled
+                                        onToggled: bindings.setProperty(row.index,"releaseEnabled",checked)
+                                    }
+                                    KeyBindingActionEditor {
+                                        id: pressEditor
+                                        objectName: "bindingPressEditor_"+row.index
+                                        Layout.fillWidth: true
+                                        visible: !row.editingRelease
+                                        enabled: !card.running
+                                        binding: row; bindingsModel: bindings
+                                    }
+                                    KeyBindingActionEditor {
+                                        id: releaseEditor
+                                        objectName: "bindingReleaseEditor_"+row.index
+                                        Layout.fillWidth: true
+                                        visible: row.editingRelease
+                                        enabled: !card.running && row.releaseEnabled
+                                        binding: row; bindingsModel: bindings; releaseAction: true
                                     }
                                 }
                             }
@@ -410,7 +428,7 @@ ComponentFrame {
             }
             Text {
                 Layout.fillWidth: true
-                text: card.message || (card.running ? "Esc 停止 · 松键停止连发" : "")
+                text: card.message || (card.running ? "Esc 停止 · 按下/抬起分别发送" : "")
                 color: card.message ? Theme.error : Theme.muted
                 font.pixelSize: 11
                 elide: Text.ElideRight

@@ -41,7 +41,8 @@ void KeyBindingInput::setEnabled(bool enabled) {
 void KeyBindingInput::releaseKeys() {
     const auto held = m_held;
     m_held.clear();
-    for (const int key : held) emit keyReleased(key);
+    for (const int key : held) emit keyCanceled(key);
+    emit keysCanceled();
 }
 
 bool KeyBindingInput::editing() const {

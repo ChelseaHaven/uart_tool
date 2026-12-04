@@ -72,7 +72,7 @@ set(qml_files
     qml/components/TextEditingMenu.qml qml/components/AppTextField.qml qml/components/AppSpinBox.qml
     qml/components/AppButton.qml qml/components/FieldLabel.qml qml/components/HorizontalToolbar.qml
     qml/components/ConfigCombo.qml qml/components/SerialConfigPanel.qml
-    qml/components/ReceivePanel.qml qml/components/RawReceivePanel.qml qml/components/ReceiveTextEdit.qml qml/components/SendPanel.qml qml/components/SendEndingCombo.qml qml/components/QuickSendCard.qml qml/components/KeyBindingCard.qml qml/components/GlobalVariablesCard.qml qml/components/ParameterSendEditor.qml
+    qml/components/ReceivePanel.qml qml/components/RawReceivePanel.qml qml/components/ReceiveTextEdit.qml qml/components/SendPanel.qml qml/components/SendEndingCombo.qml qml/components/QuickSendCard.qml qml/components/KeyBindingCard.qml qml/components/KeyBindingActionEditor.qml qml/components/GlobalVariablesCard.qml qml/components/ParameterSendEditor.qml
     qml/components/PlotParametersPopup.qml qml/components/PlotReferenceEditor.qml
     qml/components/ComponentMenu.qml qml/components/PlotPreview.qml qml/components/XYPlotCard.qml qml/components/ComponentWorkspace.qml qml/components/TimePlotCard.qml qml/components/PlotIconButton.qml
     qml/components/ProtocolPanel.qml qml/components/ProtocolSelector.qml qml/components/BinaryCommandSelector.qml qml/components/CascadeMenuButton.qml qml/components/BinaryProtocolEditor.qml qml/components/ChecksumRuleEditor.qml qml/components/FrameStructureEditor.qml qml/components/DataFieldsEditor.qml)

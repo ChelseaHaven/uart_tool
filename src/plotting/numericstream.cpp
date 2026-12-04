@@ -106,9 +106,8 @@ QVector<NumericStream::ExportRow> NumericStream::exportRows(const QStringList &k
         const auto found=m_history.find(keys[column]);
         if(found==m_history.end()) continue;
         for(const auto &sample:found->second) {
-            auto [it,inserted]=rows.try_emplace(sample.frame,ExportRow{sample.frame,sample.time,{}});
-            if(inserted) for(qsizetype i=0;i<keys.size();++i) it->second.values.append(QString());
-            it->second.values[column]=QString::number(sample.value,'g',17);
+            const auto it=rows.try_emplace(sample.frame,ExportRow{sample.frame,sample.time,{}}).first;
+            it->second.values.append({column,sample.value});
         }
     }
     QVector<ExportRow> result;

@@ -580,6 +580,142 @@ private slots:
 #endif
     }
 
+    void keyBindingReleaseUi() {
+#ifndef Q_OS_UNIX
+        QSKIP("Requires a pseudo-terminal");
+#else
+        Pty port; QVERIFY(!port.path.isEmpty());
+        ApplicationServices services; QQmlApplicationEngine engine;
+        engine.rootContext()->setContextProperty("sendSession",&services.sendSession());
+        engine.rootContext()->setContextProperty("appSettings",&services.settings());
+        engine.rootContext()->setContextProperty("serialConnection",&services.serialConnection());
+        engine.rootContext()->setContextProperty("receiveSession",&services.receiveSession());
+        engine.rootContext()->setContextProperty("protocolSession",&services.protocolSession());
+        engine.load(QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/Main.qml")));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window=qobject_cast<QQuickWindow *>(engine.rootObjects().first()); QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window)); window->requestActivate(); QTRY_VERIFY(window->isActive());
+        auto *workspace=window->findChild<QQuickItem *>("componentWorkspace"); QVERIFY(workspace);
+        QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",Q_ARG(QVariant,QVariant("key-bindings")),Q_ARG(QVariant,QPointF(32,48))));
+        auto *card=visualItem(workspace,"keyBindingCard_1"); QVERIFY(card);
+        auto *run=visualItem(card,"runKeyBindings"); QVERIFY(run);
+        QVERIFY(services.serialConnection().openPort(port.path));
+        QVariantMap binding{{"keyCode",int(Qt::Key_W)},{"command","down"},{"mode",0},
+            {"repeat",true},{"intervalMs",20},{"ending","none"},
+            {"release",QVariantMap{{"enabled",true},{"mode",0},{"text","up"},{"ending","crlf"}}}};
+        const auto restore=[&] {
+            return QMetaObject::invokeMethod(card,"restoreBindings",Q_ARG(QVariant,QVariantList{binding}));
+        };
+        QVERIFY(restore());
+        QSignalSpy sent(&services.sendSession(),&SendSession::bytesSubmitted);
+        QVERIFY(QMetaObject::invokeMethod(run,"clicked")); QVERIFY(card->property("running").toBool());
+        QTest::keyPress(window,Qt::Key_W); QCOMPARE(sent.first().first().toByteArray(),QByteArray("down"));
+        QTRY_VERIFY(sent.size()>=3);
+        QKeyEvent autoRelease(QEvent::KeyRelease,Qt::Key_W,Qt::NoModifier,"w",true,1);
+        QCoreApplication::sendEvent(window,&autoRelease);
+        QCOMPARE(sent.last().first().toByteArray(),QByteArray("down"));
+        QTest::keyRelease(window,Qt::Key_W);
+        QCOMPARE(sent.last().first().toByteArray(),QByteArray("up\r\n"));
+        const auto releasedCount=sent.size(); QTest::qWait(70); QCOMPARE(sent.size(),releasedCount);
+        QTest::keyPress(window,Qt::Key_W);
+        auto *receive=window->findChild<QQuickItem *>("receiveText"); QVERIFY(receive);
+        receive->forceActiveFocus();
+        const auto cancelCount=sent.size(); QTest::keyRelease(window,Qt::Key_W); QTest::qWait(50);
+        QCOMPARE(sent.size(),cancelCount); // Focus changes cancel held keys, they are not release actions.
+        card->forceActiveFocus(); QTest::keyClick(window,Qt::Key_Escape);
+        QVERIFY(!card->property("running").toBool());
+        binding["repeat"]=false;
+        for(int limit : {1,3}) {
+            binding["release"]=QVariantMap{{"enabled",true},{"mode",0},{"text","up"},{"ending","crlf"},
+                {"repeat",true},{"intervalMs",20},{"count",limit}};
+            QVERIFY(restore()); QVERIFY(QMetaObject::invokeMethod(run,"clicked"));
+            QVERIFY(card->property("running").toBool());
+            for(int cycle=0;cycle<2;++cycle) {
+                const auto before=sent.size();
+                QTest::keyClick(window,Qt::Key_W);
+                QTRY_COMPARE(sent.size(),before+1+limit);
+                for(int i=before+1;i<sent.size();++i)
+                    QCOMPARE(sent.at(i).first().toByteArray(),QByteArray("up\r\n"));
+                QTest::qWait(70); QCOMPARE(sent.size(),before+1+limit);
+            }
+            QTest::keyClick(window,Qt::Key_Escape);
+        }
+        binding["repeat"]=true;
+        binding["release"]=QVariantMap{{"enabled",true},{"mode",0},{"text","up"},{"ending","crlf"},
+            {"repeat",true},{"intervalMs",20}};
+        QVERIFY(restore()); QVERIFY(QMetaObject::invokeMethod(run,"clicked"));
+        QTest::keyPress(window,Qt::Key_W);
+        QTest::keyRelease(window,Qt::Key_W);
+        const auto releaseRepeatStart=sent.size();
+        QTRY_VERIFY(sent.size()>=releaseRepeatStart+2);
+        QCOMPARE(sent.last().first().toByteArray(),QByteArray("up\r\n"));
+        QTest::keyPress(window,Qt::Key_W);
+        const auto pressedAgain=sent.size();
+        QTest::qWait(65);
+        for(int i=pressedAgain;i<sent.size();++i)
+            QCOMPARE(sent.at(i).first().toByteArray(),QByteArray("down"));
+        QTest::keyRelease(window,Qt::Key_W);
+        const auto releasedAgain=sent.size();
+        QTRY_VERIFY(sent.size()>releasedAgain);
+        receive->forceActiveFocus(); // Cancel even though no key is held now.
+        const auto releaseCanceled=sent.size(); QTest::qWait(70);
+        QCOMPARE(sent.size(),releaseCanceled);
+        card->forceActiveFocus(); QTest::keyClick(window,Qt::Key_Escape);
+        QVERIFY(!card->property("running").toBool());
+        binding["repeat"]=false;
+        binding["release"]=QVariantMap{{"enabled",true},{"mode",1},{"text","00 FF"},{"ending","none"}};
+        QVERIFY(restore()); QVERIFY(QMetaObject::invokeMethod(run,"clicked"));
+        const auto hexStart=sent.size(); QTest::keyClick(window,Qt::Key_W);
+        QCOMPARE(sent.size(),hexStart+2); QCOMPARE(sent.last().first().toByteArray(),QByteArray::fromHex("00ff"));
+        QTest::keyClick(window,Qt::Key_Escape);
+        QVERIFY(QMetaObject::invokeMethod(workspace,"addWidget",Q_ARG(QVariant,QVariant("global-variables")),Q_ARG(QVariant,QPointF(60,270))));
+        auto *variables=visualItem(workspace,"globalVariablesCard_2"); QVERIFY(variables);
+        auto *name=visualItem(variables,"parameterName_0"); auto *value=visualItem(variables,"parameterValue_0"); QVERIFY(name && value);
+        name->setProperty("text","speed"); QVERIFY(QMetaObject::invokeMethod(name,"textEdited"));
+        value->setProperty("text","1.5"); QVERIFY(QMetaObject::invokeMethod(value,"textEdited"));
+        binding["release"]=QVariantMap{{"enabled",true},{"mode",2},{"text",""},{"ending","lf"},
+            {"parameters",QVariantList{QVariantMap{{"name","vx"},{"value","-${speed}"},{"step","0.1"}}}}};
+        QVERIFY(restore());
+        auto *tile=visualItem(card,"bindingTile_0"); QVERIFY(tile);
+        auto *settings=tile->property("settingsPopup").value<QObject *>(); QVERIFY(settings);
+        QVERIFY(QMetaObject::invokeMethod(settings,"open"));
+        QTRY_VERIFY(settings->property("opened").toBool());
+        auto *content=settings->property("contentItem").value<QQuickItem *>(); QVERIFY(content);
+        auto *releaseTab=visualItem(content,"keyReleaseTab_0"); QVERIFY(releaseTab);
+        QVERIFY(QMetaObject::invokeMethod(releaseTab,"clicked"));
+        auto *releaseToggle=visualItem(content,"enableKeyRelease_0"); QVERIFY(releaseToggle && releaseToggle->isVisible());
+        QVERIFY(releaseToggle->property("checked").toBool());
+        auto *releaseRepeat=visualItem(content,"keyBindingReleaseRepeat_0"); QVERIFY(releaseRepeat && releaseRepeat->isVisible());
+        releaseRepeat->setProperty("checked",true);
+        QVERIFY(QMetaObject::invokeMethod(releaseRepeat,"toggled"));
+        auto *releaseInterval=visualItem(content,"keyBindingReleaseInterval_0"); QVERIFY(releaseInterval && releaseInterval->isEnabled());
+        releaseInterval->setProperty("text","35");
+        QVERIFY(QMetaObject::invokeMethod(releaseInterval,"textEdited"));
+        auto *releaseCount=visualItem(content,"keyBindingReleaseCount_0"); QVERIFY(releaseCount && releaseCount->isEnabled());
+        releaseCount->setProperty("text","");
+        QVERIFY(QMetaObject::invokeMethod(releaseCount,"textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(run,"clicked"));
+        QVERIFY(!card->property("running").toBool());
+        releaseCount->setProperty("text","3");
+        QVERIFY(QMetaObject::invokeMethod(releaseCount,"textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(run,"clicked")); QVERIFY(card->property("running").toBool());
+        QTest::keyPress(window,Qt::Key_W);
+        value->setProperty("text","2"); QVERIFY(QMetaObject::invokeMethod(value,"textEdited"));
+        QTest::keyRelease(window,Qt::Key_W);
+        QCOMPARE(sent.last().first().toByteArray(),QByteArray("vx:-2\n"));
+        const auto variableReleaseStart=sent.size();
+        QTRY_VERIFY(sent.size()>variableReleaseStart);
+        QCOMPARE(sent.last().first().toByteArray(),QByteArray("vx:-2\n"));
+        QVERIFY(window->close());
+        const auto closedCount=sent.size(); QTest::qWait(80); QCOMPARE(sent.size(),closedCount);
+        const auto saved=services.settings().componentLayouts()->lastLayout().value("components").toList().first().toMap();
+        const auto release=saved.value("bindings").toList().first().toMap().value("release").toMap();
+        QVERIFY(release.value("enabled").toBool()); QCOMPARE(release.value("mode").toInt(),2);
+        QVERIFY(release.value("repeat").toBool()); QCOMPARE(release.value("intervalMs").toInt(),35);
+        QCOMPARE(release.value("count").toInt(),3);
+        QCOMPARE(release.value("parameters").toList().first().toMap().value("value").toString(),QString("-${speed}"));
+#endif
+    }
     void keyBindingTileReorder() {
         ApplicationServices services; QQmlApplicationEngine engine;
         engine.rootContext()->setContextProperty("sendSession",&services.sendSession());
@@ -1428,6 +1564,63 @@ private slots:
         stream.appendFrame(frame);
         QVERIFY(!plot.following());
         plot.resetView(); QVERIFY(!plot.selecting()); QVERIFY(plot.following());
+    }
+    void exportMoreThanEightParameters() {
+        NumericStream stream;
+        DecodedFrame frame;
+        QStringList keys;
+        for(int i=1;i<=12;++i) {
+            const auto name=QStringLiteral("p%1").arg(i);
+            frame.fields.append({name,"float64",double(i),8,1});
+            keys.append(QString::number(name.size())+":"+name+":-1");
+        }
+        for(int i=0;i<2000;++i) stream.appendFrame(frame);
+        QQmlEngine engine;
+        QQmlComponent component(&engine,QUrl::fromLocalFile(QStringLiteral(UART_SOURCE_DIR "/qml/components/TimePlotCard.qml")));
+        QQuickWindow window;
+        QScopedPointer<QObject> object(component.createWithInitialProperties({
+            {"series",QVariant::fromValue(&stream)},{"instanceId",1}}));
+        QVERIFY2(object,qPrintable(component.errorString()));
+        auto *card=qobject_cast<QQuickItem *>(object.data()); QVERIFY(card);
+        card->setParentItem(window.contentItem()); card->setSize(QSizeF(600,500));
+        window.resize(600,500); window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        QVERIFY(card->setProperty("selectedKeys",keys.mid(0,8)));
+        auto *plot=qobject_cast<TimeSeriesPlot *>(visualItem(card,"timePlot_1")); QVERIFY(plot);
+        QTRY_COMPARE(plot->channels().size(),8);
+        QVERIFY(QMetaObject::invokeMethod(card,"openExportParameters"));
+        auto *popup=card->property("exportParameterPopup").value<QObject *>(); QVERIFY(popup);
+        QTRY_VERIFY(popup->property("opened").toBool());
+        auto *content=popup->property("contentItem").value<QQuickItem *>(); QVERIFY(content);
+        auto *ninth=visualItem(content,"exportChannel_1_8"); QVERIFY(ninth && ninth->isEnabled());
+        ninth->setProperty("checked",true);
+        QVERIFY(QMetaObject::invokeMethod(ninth,"toggled"));
+        auto *all=visualItem(content,"selectAllExportChannels_1"); QVERIFY(all);
+        QVERIFY(QMetaObject::invokeMethod(all,"clicked"));
+        auto *begin=visualItem(content,"beginTimeRangeExport_1"); QVERIFY(begin && begin->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(begin,"clicked"));
+        QTRY_VERIFY(plot->selecting());
+        QCOMPARE(plot->exportChannels().size(),12);
+        QCOMPARE(plot->channels().size(),8);
+        const auto left=plot->mapToScene(QPointF(62,60)).toPoint();
+        const auto right=plot->mapToScene(QPointF(plot->width()-14,60)).toPoint();
+        QTest::mousePress(&window,Qt::LeftButton,Qt::NoModifier,left);
+        QTest::mouseMove(&window,right,1);
+        QTest::mouseRelease(&window,Qt::LeftButton,Qt::NoModifier,right);
+        QVERIFY(plot->hasSelection());
+        for(auto &field:frame.fields) field.value=-987654321.;
+        stream.appendFrame(frame);
+        QTemporaryDir dir;
+        const auto path=dir.filePath("twelve.csv");
+        QVERIFY(plot->exportSelection(QUrl::fromLocalFile(path)).isEmpty());
+        QFile file(path); QVERIFY(file.open(QIODevice::ReadOnly));
+        const auto csv=file.readAll();
+        QVERIFY(csv.size()>64*1024); // Exercise multiple output chunks.
+        QCOMPARE(csv.split('\n').first().split(',').size(),14);
+        QVERIFY(csv.contains("data.p12"));
+        QVERIFY(csv.contains(",1,1,2,3,4,5,6,7,8,9,10,11,12\r\n"));
+        QVERIFY(!csv.contains("-987654321"));
+        QCOMPARE(csv.count('\n'),2001);
     }
     void timeRangeDialogReopens() {
         NumericStream stream;

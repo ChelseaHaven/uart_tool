@@ -30,6 +30,16 @@ void TimeSeriesPlot::setChannels(const QStringList &channels) {
     m_historyHeld=false;
     m_channels=limited; refresh(); emit channelsChanged();
 }
+void TimeSeriesPlot::setExportChannels(const QStringList &channels) {
+    if(m_selecting) return; // Columns stay paired with their frozen snapshot.
+    QStringList unique;
+    for(const auto &key:channels) {
+        if(!unique.contains(key)) unique.append(key);
+        if(unique.size()>=NumericStream::MaxChannels) break;
+    }
+    if(m_exportChannels==unique) return;
+    m_exportChannels=unique; emit exportChannelsChanged();
+}
 void TimeSeriesPlot::setReferenceEnabled(bool enabled) {
     if (m_referenceEnabled == enabled) return;
     m_referenceEnabled = enabled;
@@ -215,8 +225,9 @@ void TimeSeriesPlot::setSelecting(bool enabled) {
         emit viewChanged();
     }
     if(enabled && m_stream) {
-        m_exportRows=m_stream->exportRows(m_channels);
-        for(const auto &key:m_channels) {
+        const auto &keys=m_exportChannels.isEmpty() ? m_channels : m_exportChannels;
+        m_exportRows=m_stream->exportRows(keys);
+        for(const auto &key:keys) {
             QString name=key;
             for(const auto &entry:m_stream->channels()) {
                 const auto channel=entry.toMap();
@@ -273,18 +284,28 @@ QString TimeSeriesPlot::exportSelection(const QUrl &url) const {
     if(!hasSelection() || !url.isLocalFile()) return QStringLiteral("请选择时间段和本地保存位置。");
     auto escape=[](QString text) { text.replace('"',QStringLiteral("\"\"")); return '"'+text+'"'; };
     QByteArray data("\xef\xbb\xbftime_s,frame");
+    QSaveFile file(url.toLocalFile());
+    if(!file.open(QIODevice::WriteOnly)) return QStringLiteral("导出失败：%1").arg(file.errorString());
     for(const auto &name:m_exportNames) data+=','+escape("data."+name).toUtf8();
     data+="\r\n";
     int count=0;
     for(const auto &row:m_exportRows) {
         if(row.time<m_selectionLeft || row.time>m_selectionRight) continue;
         data+=QByteArray::number(row.time,'f',9)+','+QByteArray::number(row.frame);
-        for(const auto &value:row.values) data+=','+value.toUtf8();
+        qsizetype cell=0;
+        for(qsizetype column=0;column<m_exportNames.size();++column) {
+            data+=',';
+            if(cell<row.values.size() && row.values[cell].first==column)
+                data+=QByteArray::number(row.values[cell++].second,'g',17);
+        }
         data+="\r\n"; ++count;
+        if(data.size()>=64*1024) {
+            if(file.write(data)!=data.size()) return QStringLiteral("导出失败：%1").arg(file.errorString());
+            data.clear();
+        }
     }
     if(!count) return QStringLiteral("所选区间没有数据。");
-    QSaveFile file(url.toLocalFile());
-    if(!file.open(QIODevice::WriteOnly) || file.write(data)!=data.size() || !file.commit())
+    if(file.write(data)!=data.size() || !file.commit())
         return QStringLiteral("导出失败：%1").arg(file.errorString());
     return {};
 }
