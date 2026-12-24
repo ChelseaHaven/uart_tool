@@ -1,6 +1,22 @@
 [
   {
-    "name": "Qt-6.12.0-gcc_64-x86_64",
+    "name": "Qt 6.12.1 MinGW 64-bit",
+    "isTrusted": true,
+    "compilers": {
+      "C": "D:/Qt/Tools/mingw1510_64/bin/gcc.exe",
+      "CXX": "D:/Qt/Tools/mingw1510_64/bin/g++.exe"
+    },
+    "preferredGenerator": {
+      "name": "Ninja"
+    },
+    "toolchainFile": "D:/Qt/6.12.1/mingw_64/lib/cmake/Qt6/qt.toolchain.cmake",
+    "environmentVariables": {
+      "PATH": "D:/Qt/Tools/mingw1510_64/bin;D:/Qt/6.12.1/mingw_64/bin;D:/Qt/Tools/Ninja;D:/Qt/Tools/CMake_64/bin;${env:PATH}",
+      "VSCODE_QT_INSTALLATION": "D:/Qt/6.12.1/mingw_64"
+    }
+  },
+  {
+    "name": "Qt-6.12.1-mingw_64-x86_64",
     "isTrusted": true,
     "preferredGenerator": {
       "name": "Ninja"
@@ -11,9 +27,34 @@
       "CMAKE_CXX_FLAGS_RELWITHDEBINFO_INIT": "-DQT_QML_DEBUG -DQT_DECLARATIVE_DEBUG"
     },
     "environmentVariables": {
-      "VSCODE_QT_INSTALLATION": "/home/kwille/Qt/6.12.0/gcc_64",
-      "PATH": "${env:PATH}:/home/kwille/Qt/Tools/Ninja"
+      "VSCODE_QT_INSTALLATION": "D:\\Qt\\6.12.1\\mingw_64",
+      "PATH": "D:\\Qt\\6.12.1\\mingw_64\\bin;${env:PATH};D:\\Qt\\Tools\\Ninja;D:\\Qt\\Tools\\mingw1510_64\\bin"
     },
-    "toolchainFile": "/home/kwille/Qt/6.12.0/gcc_64/lib/cmake/Qt6/qt.toolchain.cmake"
+    "toolchainFile": "D:\\Qt\\6.12.1\\mingw_64\\lib\\cmake\\Qt6\\qt.toolchain.cmake",
+    "compilers": {
+      "C": "D:\\Qt\\Tools\\mingw1510_64\\bin\\gcc.exe",
+      "CXX": "D:\\Qt\\Tools\\mingw1510_64\\bin\\g++.exe"
+    }
+  },
+  {
+    "name": "Qt-6.12.1-mingw_64-x86_64",
+    "isTrusted": true,
+    "preferredGenerator": {
+      "name": "Ninja"
+    },
+    "cmakeSettings": {
+      "QT_QML_GENERATE_QMLLS_INI": "ON",
+      "CMAKE_CXX_FLAGS_DEBUG_INIT": "-DQT_QML_DEBUG -DQT_DECLARATIVE_DEBUG",
+      "CMAKE_CXX_FLAGS_RELWITHDEBINFO_INIT": "-DQT_QML_DEBUG -DQT_DECLARATIVE_DEBUG"
+    },
+    "environmentVariables": {
+      "VSCODE_QT_INSTALLATION": "D:\\Qt\\6.12.1\\mingw_64",
+      "PATH": "D:\\Qt\\6.12.1\\mingw_64\\bin;${env:PATH};D:\\Qt\\Tools\\Ninja;D:\\Qt\\Tools\\mingw1510_64\\bin"
+    },
+    "toolchainFile": "D:\\Qt\\6.12.1\\mingw_64\\lib\\cmake\\Qt6\\qt.toolchain.cmake",
+    "compilers": {
+      "C": "D:\\Qt\\Tools\\mingw1510_64\\bin\\gcc.exe",
+      "CXX": "D:\\Qt\\Tools\\mingw1510_64\\bin\\g++.exe"
+    }
   }
 ]

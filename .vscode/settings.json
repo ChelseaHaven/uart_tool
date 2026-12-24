@@ -1,8 +1,11 @@
 {
-    "cmake.options.statusBarVisibility": "visible",
-    "qt-core.qtInstallationRoot": "/home/kwille/Qt",
-    "cmake.cmakePath": "/home/kwille/Qt/Tools/CMake/bin/cmake",
-    "cmake.useCMakePresets": "always",
-    "cmake.configureOnOpen": true,
-    "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools"
+  "cmake.options.statusBarVisibility": "visible",
+  "qt-core.qtInstallationRoot": "D:/Qt",
+  "cmake.cmakePath": "D:/Qt/Tools/CMake_64/bin/cmake.exe",
+  "cmake.useCMakePresets": "always",
+  "cmake.configureOnOpen": true,
+  "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+  "terminal.integrated.env.windows": {
+    "PATH": "D:/Qt/Tools/mingw1510_64/bin;D:/Qt/6.12.1/mingw_64/bin;D:/Qt/Tools/Ninja;D:/Qt/Tools/CMake_64/bin;${env:PATH}"
+  }
 }
